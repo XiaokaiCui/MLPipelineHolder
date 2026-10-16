@@ -84,7 +84,7 @@ Do not infer object size without evidence. Propose likely disk-backed candidates
 - Ask before enabling memory_saving_mode or memory_profile_logging unless the user has already delegated the choice.
 - Use `overridden_outputs` only when successive stages intentionally replace the same large output. The target must be an existing globally upstream block or atom that declares the same output; alternatives in the same integer priority group cannot point to each other.
 
-For partial reruns, use `run_from(...)` directly, including nested paths. Earlier producers remain available, the target may consume its previous output, and later producers stay hidden until they rerun; do not manually reconstruct upstream state.
+For partial reruns, use `run_from(...)` directly, including nested paths. Earlier producers remain available, the target may consume its previous output, and later producers stay hidden until they rerun; do not manually reconstruct upstream state. For a read-only debugging view, use `graph_model(...)` or `show_graph(...)`: graph construction never executes gates or functions or loads artifact values. Its Designed source follows registration; Actual previews what node inspection resolves from currently committed state, or reports Unavailable. The graph includes no value metadata in this version.
 
 ## 6. Plan for Save and Load
 

@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from typing import Any
+from unittest.mock import patch
+
+from mlpipelineholder import PipelineHolder, RegistrationError, ResolutionError
+from mlpipelineholder.persistence.artifacts.store import ArtifactStore
+
+
+def produce_value() -> int:
+    return 4
+
+
+def consume_value(value: int) -> int:
+    return value + 1
+
+
+def produce_four() -> tuple[int, int, int, int]:
+    return 1, 2, 3, 4
+
+
+def consume_a(a: int) -> int:
+    return a + 1
+
+
+def consume_c(c: int) -> int:
+    return c + 1
+
+
+def collect_order(z: int, a: int, *values: int, flag: int = 0, **extras: int) -> int:
+    return z + a + sum(values) + flag + sum(extras.values())
+
+
+def take_default(value: int = 10) -> int:
+    return value
+
+
+def produce_many() -> tuple[int, ...]:
+    return tuple(range(33))
+
+
+def gate_callable() -> bool:
+    raise AssertionError("Graph building must not execute a gate")
+
+
+class GraphModelTests(unittest.TestCase):
+    @staticmethod
+    def _registration(model: dict[str, Any], name: str, index: int = 0) -> dict[str, Any]:
+        return next(n for n in model["nodes"] if n["name"] == name)["registrations"][index]
+
+    def test_input_order_follows_signature_and_registered_helper_order(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            config = {name: i for i, name in enumerate(("zz", "aa", "second_item", "first_item", "ff", "two", "one"), 1)}
+            pipeline = PipelineHolder("root", config, Path(temp_dir), strict_mode=True)
+            block = pipeline.add_block("collector", 1)
+            block.register_args("selected_args", ["second_item", "first_item"])
+            block.register_kwargs("selected_kwargs", {"second": "two", "first": "one"})
+            block.register_function(
+                collect_order, ["result"],
+                param_mapping={"z": "zz", "a": "aa", "flag": "ff"},
+                var_pos_name="selected_args", var_kw_name="selected_kwargs",
+            )
+            model = pipeline.graph_model("collector")
+            inputs = self._registration(model, "collector")["inputs"]
+            self.assertEqual(
+                [item["argument"] for item in inputs],
+                ["z", "a", "*values[0]", "*values[1]", "flag", "**extras.second", "**extras.first"],
+            )
+            self.assertEqual(
+                [item["name"] for item in inputs],
+                ["zz", "aa", "second_item", "first_item", "ff", "two", "one"],
+            )
+            self.assertTrue(all(item["actual"]["status"] == "available" for item in inputs))
+            self.assertIsNone(model["metadata"])
+            self.assertTrue(all(item["metadata"] is None for item in inputs))
+            json.dumps(model)
+
+    def test_expression_first_read_order_and_valid_display_labels(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {"x": 1, "y": 2, "z": 3}, Path(temp_dir))
+            block = pipeline.add_block("expression", 1)
+            block.register_expression("result = x + max(z, y)")
+            model = pipeline.graph_model("expression")
+            registration = self._registration(model, "expression")
+            self.assertEqual(registration["name"], "result")
+            self.assertEqual([item["name"] for item in registration["inputs"]], ["x", "z", "y"])
+            block.register_expression("print(x)", forced=True)
+            self.assertEqual(self._registration(pipeline.graph_model("expression"), "expression")["name"], "Print")
+            block.register_expression("logger.info(x)", forced=True)
+            self.assertEqual(self._registration(pipeline.graph_model("expression"), "expression")["name"], "Logger · info")
+            with self.assertRaises(RegistrationError):
+                block.register_expression("plot(x)")
+            block.register_expression("chart = frame.plot()", forced=True)
+            self.assertEqual(
+                self._registration(pipeline.graph_model("expression"), "expression")["name"],
+                "Plot · chart",
+            )
+
+    def test_output_order_uses_first_registered_consumer_then_name(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {}, Path(temp_dir))
+            pipeline.add_block("source", 1).register_function(produce_four, ["z_unused", "c", "a", "b_unused"])
+            first = pipeline.add_block("first_consumer", 2)
+            first.register_function(consume_c, ["out_c"], param_mapping={"c": "c"})
+            first.register_function(consume_a, ["out_a"], param_mapping={"a": "a"})
+            outputs = self._registration(pipeline.graph_model("source"), "source")["outputs"]
+            self.assertEqual([item["name"] for item in outputs], ["b_unused", "z_unused", "a", "c"])
+            self.assertEqual(outputs[2]["consumers"][0]["node_id"], "root/first_consumer")
+            self.assertEqual(outputs[2]["consumers"][0]["registration_index"], 1)
+
+    def test_designed_producer_prefers_last_committed_then_first_unknown_then_lowest(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {}, Path(temp_dir))
+            for name, priority in (("first", 1.1), ("second", 1.2)):
+                child = PipelineHolder(name, {}, Path(temp_dir) / name)
+                child.add_block("produce", 1).register_function(produce_value, ["value"])
+                child.add_gate_block(gate_callable)
+                pipeline.add_child_pipeline(child, priority)
+            pipeline.add_block("consumer", 2).register_function(
+                consume_value, ["result"], param_mapping={"value": "value"}
+            )
+            with patch("mlpipelineholder.execution.gate_block.GateBlock.evaluate", side_effect=AssertionError("gate executed")):
+                first = self._registration(pipeline.graph_model("consumer"), "consumer")["inputs"][0]
+                self.assertEqual(first["designed"]["address"]["pipeline"], "first")
+                self.assertEqual(first["designed"]["status"], "unknown")
+                self.assertEqual(first["actual"]["status"], "unavailable")
+                # Committed values prove which registered provider is active without gate evaluation.
+                second_child = pipeline.get_child_pipeline("second")
+                second_child.producer_outputs["produce"] = {"value": 8}
+                second_child.para_value_dict["value"] = 8
+                pipeline.producer_outputs["second"] = {"value": 8}
+                now = self._registration(pipeline.graph_model("consumer"), "consumer")["inputs"][0]
+                self.assertEqual(now["designed"]["address"]["pipeline"], "second")
+                self.assertEqual(now["actual"]["address"]["pipeline"], "second")
+
+    def test_default_comparison_uses_strict_and_non_strict_sources(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {"value": 7}, Path(temp_dir))
+            pipeline.add_block("defaults", 1).register_function(take_default, ["out"])
+            item = self._registration(pipeline.graph_model("defaults"), "defaults")["inputs"][0]
+            self.assertEqual(item["designed"]["kind"], "default")
+            self.assertEqual(item["actual"]["kind"], "config")
+            self.assertEqual(list(item["default_comparison"]), ["Strict mode", "Non-strict mode"])
+            self.assertEqual(item["comparison"], "mismatch")
+            pipeline.set_strict_mode(True)
+            item = self._registration(pipeline.graph_model("defaults"), "defaults")["inputs"][0]
+            self.assertEqual(item["actual"]["kind"], "default")
+            self.assertEqual(item["comparison"], "mismatch")
+
+    def test_missing_expression_input_is_unavailable_not_an_implicit_default(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {}, Path(temp_dir))
+            pipeline.add_block("expression", 1).register_expression("result = missing + 1")
+            item = self._registration(pipeline.graph_model("expression"), "expression")["inputs"][0]
+            self.assertEqual(item["designed"]["status"], "unavailable")
+            self.assertEqual(item["actual"]["status"], "unavailable")
+
+    def test_nested_producer_uses_exact_internal_address(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            pipeline = PipelineHolder("root", {}, tmp / "root")
+            child = PipelineHolder("child", {}, tmp / "child")
+            child.add_block("inner", 1).register_function(produce_value, ["value"])
+            pipeline.add_child_pipeline(child, 1)
+            pipeline.add_block("consumer", 2).register_function(
+                consume_value, ["result"], param_mapping={"value": "value"}
+            )
+            pipeline.run_all()
+            item = self._registration(pipeline.graph_model("consumer"), "consumer")["inputs"][0]
+            address = {"pipeline": "child", "node": "inner", "output": "value"}
+            self.assertEqual(item["designed"]["address"], address)
+            self.assertEqual(item["actual"]["address"], address)
+            self.assertEqual(item["comparison"], "match")
+            self.assertEqual(child.get_value("value"), 4)
+
+    def test_artifact_and_gate_are_not_loaded_or_called(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {}, Path(temp_dir))
+            producer = pipeline.add_block("producer", 1)
+            producer.register_function(produce_value, ["value"], save_to_disk=["value"])
+            pipeline.add_block("consumer", 2).register_function(consume_value, ["result"])
+            pipeline.run_all()
+            with patch.object(ArtifactStore, "load", side_effect=AssertionError("loaded")), patch.object(
+                pipeline, "_copy_value", side_effect=AssertionError("copied")
+            ):
+                preview = self._registration(pipeline.graph_model("consumer"), "consumer")["inputs"][0]
+                self.assertEqual(preview["actual"]["address"], {"pipeline": "root", "node": "producer", "output": "value"})
+                rendered = pipeline.show_graph("consumer")
+                content = rendered._repr_html_()
+                self.assertIn("application/json", content)
+                self.assertIn("Previous function", content)
+
+    def test_fixed_caps_keep_full_model_and_escape_embedded_json(self) -> None:
+        from mlpipelineholder.presentation.graph_html import render_graph
+
+        with TemporaryDirectory() as temp_dir:
+            names = [f"v{i}" for i in range(33)]
+            pipeline = PipelineHolder("root", {name: i for i, name in enumerate(names)}, Path(temp_dir))
+            pipeline.add_block("wide", 1).register_expression("result = " + " + ".join(names))
+            model = pipeline.graph_model("wide")
+            self.assertEqual(len(self._registration(model, "wide")["inputs"]), 33)
+            self.assertEqual(model["limits"], {"inputs": 32, "outputs": 32, "consumers": 16})
+            model["nodes"][0]["registrations"][0]["name"] = "</script><script>alert(1)</script>"
+            html = render_graph(model)
+            self.assertNotIn("</script><script>alert(1)</script>", html)
+            self.assertIn("\\u003c/script>", html)
+            self.assertIn("not shown", html)
+
+    def test_output_and_consumer_caps_are_renderer_only(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {}, Path(temp_dir))
+            names = ["shared"] + [f"unused_{i:02}" for i in range(32)]
+            pipeline.add_block("source", 1).register_function(produce_many, names)
+            for index in range(17):
+                pipeline.add_block(f"consumer_{index:02}", index + 2).register_function(
+                    consume_value, [f"output_{index:02}"], param_mapping={"value": "shared"}
+                )
+            graph = pipeline.graph_model("source")
+            outputs = self._registration(graph, "source")["outputs"]
+            self.assertEqual(len(outputs), 33)
+            self.assertEqual(outputs[0]["name"], "unused_00")
+            self.assertEqual(outputs[-1]["name"], "shared")
+            self.assertEqual(len(outputs[-1]["consumers"]), 17)
+            self.assertEqual(outputs[-1]["consumers"][0]["node_id"], "root/consumer_00")
+            self.assertEqual(graph["limits"], {"inputs": 32, "outputs": 32, "consumers": 16})
+            self.assertGreaterEqual(graph["build_duration_ms"], 0)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is not installed")
+    def test_browser_navigation_keeps_registration_index_and_static_fallback(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            pipeline = PipelineHolder("root", {}, tmp / "project")
+            pipeline.add_block("source", 1).register_function(produce_value, ["value"])
+            block = pipeline.add_block("target", 2)
+            block.register_function(consume_value, ["first"], param_mapping={"value": "value"})
+            block.register_function(take_default, ["second"], param_mapping={"value": "value"})
+            script = ("<script>const g=document.querySelector('.mlp-graph'),q=x=>g.querySelector(x);"
+                      "document.body.dataset.initial=q('.indicator').textContent;"
+                      "q('.next').click();document.body.dataset.next=q('.indicator').textContent;"
+                      "q('svg .clickable').dispatchEvent(new MouseEvent('click',{bubbles:true}));"
+                      "document.body.dataset.producer=q('.indicator').textContent;"
+                      "q('.back').click();document.body.dataset.back=q('.indicator').textContent;"
+                      "document.body.dataset.fallbackHidden=String(q('.static-fallback').hidden);</script>")
+            page = tmp / "graph.html"
+            page.write_text(pipeline.show_graph("target")._repr_html_().replace("</body>", script + "</body>"))
+            result = subprocess.run(
+                ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
+                 "--disable-dev-shm-usage", "--virtual-time-budget=3000", "--dump-dom", page.as_uri()],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-500:])
+            self.assertIn('data-initial="consume_value (1/2)"', result.stdout)
+            self.assertIn('data-next="take_default (2/2)"', result.stdout)
+            self.assertIn('data-producer="produce_value"', result.stdout)
+            self.assertIn('data-back="take_default (2/2)"', result.stdout)
+            self.assertIn('data-fallback-hidden="true"', result.stdout)
+
+    def test_graph_apis_no_longer_accept_overrides(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {}, Path(temp_dir))
+            pipeline.add_block("block", 1).register_function(produce_value, ["out"], param_mapping={})
+            with self.assertRaises(TypeError):
+                pipeline.graph_model("block", overrides={"value": 1})  # pyright: ignore[reportCallIssue]
+            with self.assertRaises(TypeError):
+                pipeline.show_graph("block", overrides={"value": 1})  # pyright: ignore[reportCallIssue]
+            self.assertEqual(pipeline.graph_model("block")["metadata"], None)
+
+    def test_atom_and_child_navigation_and_empty_pipeline(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            root = PipelineHolder("root", {}, tmp / "root")
+            empty = root.graph_model()
+            self.assertEqual(empty["nodes"], [])
+            child = PipelineHolder("child", {}, tmp / "child")
+            child.add_block("inner", 1).register_function(produce_value, ["inner_value"])
+            root.add_child_pipeline(child, 1)
+            root.create_atom_child_pipeline("atom", 2, produce_value, output_variable_names="atom_value")
+            graph = root.graph_model("atom")
+            atom = next(node for node in graph["nodes"] if node["kind"] == "atom")
+            container = next(node for node in graph["nodes"] if node["kind"] == "child")
+            self.assertEqual(len(atom["registrations"]), 1)
+            self.assertEqual(container["children"], ["root/child/inner"])
+            self.assertEqual(graph["focus"]["node_id"], "root/atom")
+            atom_instance = root.get_child_pipeline("atom")
+            atom_instance.nodes.append(atom_instance.nodes[0])
+            with self.assertRaisesRegex(ResolutionError, "exactly one block"):
+                root.graph_model("atom")

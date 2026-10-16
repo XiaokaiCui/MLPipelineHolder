@@ -209,7 +209,7 @@ mark { background: #ffedb5; color: #382b00; border-radius: 2px; }
   <div class="eyebrow">Public API · Developer reference</div>
   <h1>MLPipelineHolder</h1>
   <p>Build, inspect, and evolve your experiments.<br>Every class, method, and model, organised around the way you work.</p>
-  <div class="hero-meta"><span class="badge">v0.4.5</span><span class="badge">Python &ge; 3.11</span><span class="badge">Offline-ready reference</span></div>
+  <div class="hero-meta"><span class="badge">v0.5.0</span><span class="badge">Python &ge; 3.11</span><span class="badge">Offline-ready reference</span></div>
 </header>
 
 <div class="app-bar">
@@ -1278,6 +1278,29 @@ child = pipeline.get_child_pipeline("analysis")</pre></div>
 <div class="field-label">Parameters</div><p>None.</p>
 <div class="field-label">Returns</div><p>This pipeline’s logical tree path as a string, not its filesystem directory.</p>
 <div class="example"><div class="example-title">Example</div><pre>print(pipeline.full_path())</pre></div>
+</section>
+<section class="reference-page" data-section="pipelineholder" data-label="Interactive graph" aria-labelledby="pipeline-graph">
+<h2 class="section" id="pipeline-graph">Interactive graph</h2>
+<p>A read-only, function-focused five-column graph of registered producers, ordered inputs, the selected function, ordered outputs and registered consumers. The graph preserves <code>__repr__()</code> and <code>describe_pipeline()</code> as plain-text views.</p>
+<h4 class="method-name" id="PipelineHolder.graph_model">graph_model()</h4>
+<div class="sig"><span class="kw">graph_model</span>(*path_parts: <span class="arg">str</span>) -&gt; <span class="ret">dict[str, Any]</span></div>
+<p>Returns a JSON-serializable snapshot for the root pipeline. With no target, focuses the first registered node. A child path such as <code>("modeling", "train")</code> focuses that descendant. Nodes, registrations and consumer edges are derived from registration structure; source comparison uses currently visible values and the node-inspection resolution precedence without executing code.</p>
+<div class="field-label">Parameters</div>
+<ul class="param-desc"><li><code>*path_parts</code>: optional relative path ending at a block, atom or child pipeline.</li></ul>
+<div class="field-label">Returns</div><p>A complete graph model with stable addressed IDs, an ISO-8601 construction timestamp, the current strict-mode setting, registration indexes, source comparisons, and fixed display limits. <code>metadata</code> is <code>None</code> in this version; the graph does not gather type, shape or size data.</p>
+<p>Each input shows exactly one Designed source and one Actual source (or <code>Unavailable</code>). Designed producer selection prefers the last provider with a committed output, then the first gate-uncertain provider, then the lowest-priority provider; gates are not executed to make this selection. The producer connection always follows Designed, even if Actual differs. Ordinary child boundaries retain the internal producer address, and active output pointers are followed to their terminal address without loading the artifact.</p>
+<p>Inputs follow callable-argument order, including ordered registered <code>*args</code> and <code>**kwargs</code> entries; expression inputs follow first-read order. Unconsumed outputs appear first alphabetically, then consumed outputs by the first registered consumer in the potential root <code>run_all()</code> traversal, with alphabetical ties. All priority-group alternatives count as potential consumers; the graph never executes gates or predicts which alternative will run.</p>
+<div class="example"><div class="example-title">Example</div><pre>model = pipeline.graph_model("train")
+print(model["focus"], model["nodes"][0]["kind"])</pre></div>
+<h4 class="method-name" id="PipelineHolder.show_graph">show_graph()</h4>
+<div class="sig"><span class="kw">show_graph</span>(*path_parts: <span class="arg">str</span>) -&gt; <span class="ret">PipelineGraphView</span></div>
+<p>Builds a standalone HTML/SVG view from <code>graph_model()</code>. Returning the view as the final expression in a Jupyter cell displays it via <code>_repr_html_()</code>; no widget runtime, CDN or optional dependency is required. If the viewer disables scripts, a static summary remains visible. The renderer never calls back into Python when navigating.</p>
+<div class="field-label">Parameters</div><p><code>*path_parts</code> has the same meaning as in <code>graph_model()</code>.</p>
+<div class="field-label">Returns</div><p>A <code>PipelineGraphView</code> with HTML available through <code>view._repr_html_()</code>. Only ordinary multi-function blocks show Previous/Next. The fixed display limits are 32 input rectangles, 32 output rectangles and 16 consumers per output; overflow is labelled <code>+N not shown</code>. The complete model is not truncated.</p>
+<p>Graph construction never executes registered functions, expressions or gate callables, loads disk artifacts, copies large inputs, writes files or populates the inspection cache. Actual sources preview node-inspection resolution from currently committed state, conditional on the target executing; a nested <code>run_block()</code> can subsequently execute upstream work, and a gate can skip the target.</p>
+<div class="example"><div class="example-title">Show in Jupyter or export</div><pre>view = pipeline.show_graph("train")
+view  # display in Jupyter
+# Path("graph.html").write_text(view._repr_html_(), encoding="utf-8")</pre></div>
 </section>
 <section class="reference-page" data-section="pipelineholder" data-label="Runtime &amp; logging controls" aria-labelledby="pipeline-controls">
 <h2 class="section" id="pipeline-controls">Runtime &amp; logging controls</h2>

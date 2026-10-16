@@ -27,6 +27,8 @@ _PUBLIC_METHODS: dict[str, Callable[..., Any]] = {
     "PipelineHolder.refresh_copied_objects": PipelineHandler.refresh_copied_objects,
     "PipelineHolder.unload_inspection_objects": PipelineHandler.unload_inspection_objects,
     "PipelineHolder.inspect_node": PipelineHandler.inspect_node,
+    "PipelineHolder.graph_model": PipelineHandler.graph_model,
+    "PipelineHolder.show_graph": PipelineHandler.show_graph,
     "PipelineHolder.get_selected_node_output": PipelineHandler.get_selected_node_output,
     "PipelineHolder.set_strict_mode": PipelineHandler.set_strict_mode,
     "ExecutionBlock.inspect": ExecutionBlock.inspect,

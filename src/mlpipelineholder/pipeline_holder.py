@@ -90,6 +90,7 @@ from .execution.registration import AtomRegistrationMixin, RegistrationMixin
 from .presentation.print_capture import PrintCaptureMixin
 from .state.topology import TopologyMixin
 from .presentation.description import DescriptionMixin
+from .presentation.graph import GraphMixin
 from .presentation.logger import PipelineLogger
 from .core.configuration import ConfigurationMixin
 from .core.runtime_controls import RuntimeControlsMixin
@@ -152,6 +153,7 @@ class PipelineHolder(
     RegistrationMixin,
     AtomRegistrationMixin,
     DescriptionMixin,
+    GraphMixin,
     EngineMixin,
     InspectionMixin,
     ArgumentMixin,

@@ -60,6 +60,7 @@ MLPipelineHolder organises workflows into explicit execution blocks and nested c
 - Reduce RAM usage by storing large artifacts on disk without sacrificing pipeline usability. Enable `memory_saving_mode` to release objects that are no longer needed (more effective when used together with `save_to_disk`).
 - Store arbitrary experiment objects in pipeline-managed storage, with logs and results recorded through the built-in logger and persisted alongside the pipeline.
 - Run a registered function or expression with temporary input overrides, inspect its resolved arguments, and explore alternative scenarios without committing the results or invalidating the pipeline.
+- Explore a read-only, interactive function graph with `show_graph("block_name")`, or use `graph_model("block_name")` for source-only provenance data without running functions, gates, or loading disk artifacts.
 
 ### Example notebook
 
