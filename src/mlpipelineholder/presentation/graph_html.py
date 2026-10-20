@@ -18,7 +18,7 @@ _STYLE = """
 --def:#5B2B20;--def-line:#EAA083;--arg:#5B253E;--arg-line:#ED93B1;--fn:#213F66;--fn-line:#85B7EB;
 --expr:#164E41;--expr-line:#5DCAA5;--atom:#383267;--atom-line:#AFA9EC;--child:#282C34;--child-line:#959CA5;
 --ok:#1C3A23;--bad:#50292C;--unknown:#55421F}}
-.mlp-graph{font:14px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--ink);background:var(--page);padding:22px;max-width:1320px;margin:auto}
+.mlp-graph{position:relative;font:14px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;color:var(--ink);background:var(--page);padding:22px;max-width:1320px;margin:auto}
 .mlp-graph *{box-sizing:border-box}.mlp-graph h2{font-size:24px;margin:0 0 6px}.mlp-graph p{margin:0 0 14px;color:var(--muted)}
 .mlp-graph .panel{background:var(--paper);border:1px solid var(--border);border-radius:14px;overflow:hidden}
 .mlp-graph .toolbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;padding:12px 16px;border-bottom:1px solid var(--border)}
@@ -27,19 +27,18 @@ _STYLE = """
 .mlp-graph .indicator{font-weight:650}.mlp-graph .note{padding:10px 16px;border-bottom:1px solid var(--border);color:var(--muted);font-size:12px}.mlp-graph .note.warn{background:var(--unknown);color:var(--ink)}
 .mlp-graph .legend{display:flex;flex-wrap:wrap;gap:9px 14px;padding:10px 16px;border-bottom:1px solid var(--border);font-size:11px;color:var(--muted)}
 .mlp-graph .legend span{display:inline-flex;align-items:center;gap:5px}.mlp-graph .legend i{width:12px;height:12px;border:1px solid;border-radius:3px}
-.mlp-graph .location{padding:9px 16px;font-weight:650}.mlp-graph .viewport{overflow:auto;max-height:1050px;padding:4px 8px 10px}
-.mlp-graph svg{display:block;width:1120px;min-width:1120px;height:auto}.mlp-graph .edge{fill:none;stroke:var(--line);stroke-width:1.2;opacity:.7}
-.mlp-graph .axis{font-size:11px;font-weight:700;fill:var(--muted);letter-spacing:.05em;text-anchor:middle}
+.mlp-graph .location{padding:9px 16px;font-weight:650}.mlp-graph .viewport{overflow:hidden;padding:4px 8px 10px}
+.mlp-graph svg{display:block;width:100%;height:720px;touch-action:none;user-select:none;cursor:grab}.mlp-graph svg.dragging{cursor:grabbing}.mlp-graph .edge{fill:none;stroke:var(--line);stroke-width:1.2;opacity:.7;pointer-events:none}
+.mlp-graph .axis{font-size:11px;font-weight:700;fill:var(--muted);letter-spacing:.05em;text-anchor:middle;pointer-events:none}
 .mlp-graph .object-label{font-size:12px;font-weight:600;fill:var(--ink);text-anchor:middle;dominant-baseline:middle;pointer-events:none}
-.mlp-graph .bubble-label{font-size:11px;font-weight:700;fill:var(--ink);text-anchor:middle;dominant-baseline:middle;pointer-events:none}
 .mlp-graph .caption{font-size:12px;font-weight:700;fill:var(--ink);text-anchor:middle}.mlp-graph .overflow{font-size:12px;fill:var(--muted);text-anchor:middle}
 .mlp-graph .clickable{cursor:pointer}.mlp-graph .clickable:hover circle{stroke-width:3}.mlp-graph .footer{padding:12px 16px;border-top:1px solid var(--border);font-size:12px;color:var(--muted)}
 .mlp-graph .static-fallback{padding:15px;border-top:1px solid var(--border)}.mlp-graph .static-fallback h3{font-size:14px;margin:0 0 7px}
 .mlp-graph .static-fallback li{margin:3px 0;overflow-wrap:anywhere}
-.mlp-graph .tip{position:fixed;z-index:9999;display:none;max-width:360px;min-width:230px;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:var(--paper);box-shadow:0 8px 25px #0003;pointer-events:none;font-size:12px}
+.mlp-graph .tip{position:absolute;z-index:9999;display:none;max-width:360px;min-width:230px;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:var(--paper);box-shadow:0 8px 25px #0003;pointer-events:none;font-size:12px}
 .mlp-graph .tip.match{background:var(--ok)}.mlp-graph .tip.mismatch,.mlp-graph .tip.unavailable{background:var(--bad)}.mlp-graph .tip.unknown{background:var(--unknown)}
 .mlp-graph .tip strong{display:block;font-size:13px;margin-bottom:6px;overflow-wrap:anywhere}.mlp-graph .tip div{border-top:1px solid var(--border);padding:3px 0;overflow-wrap:anywhere}
-@media(max-width:680px){.mlp-graph{padding:14px}.mlp-graph h2{font-size:21px}}
+@media(max-width:680px){.mlp-graph{padding:14px}.mlp-graph h2{font-size:21px}.mlp-graph svg{height:520px}}
 """
 
 _SCRIPT = r"""
@@ -53,23 +52,30 @@ if(!model.runtime_strict_mode){const banner=host.querySelector('.note');banner.c
 const nodes=new Map(model.nodes.map(node=>[node.id,node]));
 const producers=new Map(model.nodes.map(node=>[node.pipeline.split('/').at(-1)+'/'+node.name,node.id]));
 let selected={...model.focus},history=[];
-const NS='http://www.w3.org/2000/svg', W=1120, XP=92, XI=305, XC=568, XO=806, XS=895, ROW=54;
+const NS='http://www.w3.org/2000/svg', W=1480, XP=110, XI=325, XC=625, XO=925, XS=1250;
+const SPACING=50, CIRCLE_SPACING=82, CIRCLE_R=30, FUNCTION_RX=78, FUNCTION_RY=32;
+let view={x:0,y:0,width:W,height:720}, dragging=null, focusY=360;
+function setView(){svg.setAttribute('viewBox',`${view.x} ${view.y} ${view.width} ${view.height}`)}
+function resetView(){view={x:0,y:0,width:W,height:W*svg.clientHeight/svg.clientWidth};view.y=Math.max(0,focusY-view.height/2);setView()}
 const palette={output:['--out','--out-line'],config:['--cfg','--cfg-line'],constant:['--const','--const-line'],default:['--def','--def-line'],helper:['--arg','--arg-line'],
  literal:['--arg','--arg-line'],empty:['--arg','--arg-line'],logger:['--arg','--arg-line'],block:['--fn','--fn-line'],function:['--fn','--fn-line'],expression:['--expr','--expr-line'],atom:['--atom','--atom-line'],child:['--child','--child-line']};
 function make(tag,attrs={},parent=svg){const el=document.createElementNS(NS,tag);for(const [key,value] of Object.entries(attrs))el.setAttribute(key,String(value));parent.appendChild(el);return el}
 function label(text,x,y,cls,parent=svg){const el=make('text',{x,y,class:cls},parent);el.textContent=String(text);return el}
 function short(text,n=21){text=String(text);return text.length<=n?text:text.slice(0,n-1)+'…'}
 function tooltip(element,title,rows,status=''){const show=(x,y)=>{tip.replaceChildren();const header=document.createElement('strong');header.textContent=title;tip.append(header);for(const [key,value] of rows){const row=document.createElement('div');row.textContent=key+': '+String(value);tip.append(row)}tip.className='tip '+status;tip.style.display='block';
- const width=tip.offsetWidth,height=tip.offsetHeight;tip.style.left=Math.max(8,Math.min(x+12,innerWidth-width-8))+'px';tip.style.top=Math.max(8,Math.min(y+12,innerHeight-height-8))+'px'};
+ const rect=host.getBoundingClientRect(),scaleX=rect.width/host.offsetWidth,scaleY=rect.height/host.offsetHeight;
+ const left=Math.max(0,Math.min(x,innerWidth-tip.offsetWidth*scaleX));
+ const top=Math.max(0,Math.min(y,innerHeight-tip.offsetHeight*scaleY));
+ tip.style.left=(left-rect.left)/scaleX+'px';tip.style.top=(top-rect.top)/scaleY+'px'};
  element.addEventListener('pointerenter',e=>show(e.clientX,e.clientY));element.addEventListener('pointermove',e=>show(e.clientX,e.clientY));element.addEventListener('pointerleave',()=>tip.style.display='none');
- element.addEventListener('focus',()=>{const rect=element.getBoundingClientRect();show(rect.x+rect.width/2,rect.y+rect.height/2)});element.addEventListener('blur',()=>tip.style.display='none')}
+ element.addEventListener('focus',()=>{if(element.matches(':hover'))return;const rect=element.getBoundingClientRect();show(rect.x+rect.width/2,rect.y+rect.height/2)});element.addEventListener('blur',()=>tip.style.display='none')}
 function go(nodeId,index=0){let node=nodes.get(nodeId);if(!node)return;if(node.kind==='child'){nodeId=node.children[0]||node.id;node=nodes.get(nodeId);index=0}
  if(nodeId===selected.node_id&&index===selected.registration_index)return;history.push({...selected});selected={node_id:nodeId,registration_index:index};tip.style.display='none';render()}
-function bubble(nodeId,x,y,r=18,index=0){const node=nodes.get(nodeId);if(!node)return;const color=palette[node.kind]||palette.block;
+function bubble(nodeId,x,y,index=0){const node=nodes.get(nodeId);if(!node)return;const color=palette[node.kind]||palette.block;
  const target=node.registrations[index];
  const group=make('g',{tabindex:0,role:'button','aria-label':`Focus on ${target?.name||node.name} in ${node.pipeline}/${node.name}`,'class':'clickable'});
- make('circle',{cx:x,cy:y,r,fill:`var(${color[0]})`,stroke:`var(${color[1]})`,'stroke-width':1.5,'stroke-dasharray':node.kind==='child'?'5 4':''},group);
- if(r>10)label(short(node.name,r>25?9:6),x,y,'bubble-label',group);
+ make('circle',{cx:x,cy:y,r:CIRCLE_R,fill:`var(${color[0]})`,stroke:`var(${color[1]})`,'stroke-width':1.5,'stroke-dasharray':node.kind==='child'?'5 4':''},group);
+ label(short(target?.name||node.name,20),x,y+47,'caption',group);
  tooltip(group,target?.name||node.name,[['Function',target?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Priority group',node.priority_group],['Kind',node.kind],['Internal block',node.internal_block||'—'],['Gate',node.gate?node.gate.name+' (not evaluated)':'none']]);
  group.addEventListener('click',()=>go(nodeId,index));group.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go(nodeId,index)}})}
 function producerId(address){return address?producers.get(address.pipeline+'/'+address.node)||null:null}
@@ -82,29 +88,38 @@ function rect(text,x,y,color,rows,status='',isInput=false,produced=true){const [
  if(isInput&&status!=='match'){make('circle',{cx:x+78,cy:y-14,r:5,fill:status==='unknown'?'#DBA331':'#E24B4A'},group)}
  tooltip(group,text,rows,status);group.addEventListener('pointerdown',()=>group.focus())}
 function render(){host.querySelector('.static-fallback').hidden=true;svg.replaceChildren();const node=nodes.get(selected.node_id);
- if(!node){location.textContent='No registered nodes';indicator.textContent='';back.disabled=true;prev.hidden=next.hidden=true;svg.setAttribute('viewBox','0 0 1120 170');return}
+ if(!node){location.textContent='No registered nodes';indicator.textContent='';back.disabled=true;prev.hidden=next.hidden=true;resetView();return}
  if(node.kind==='child'&&node.children.length){selected={node_id:node.children[0],registration_index:0};render();return}
  const registration=node.registrations[selected.registration_index], inputs=(registration?.inputs||[]).slice(0,limits.inputs), outputs=(registration?.outputs||[]).slice(0,limits.outputs);
- const rowCount=Math.max(8,inputs.length,outputs.length),height=116+rowCount*ROW,y0=78,center=y0+(rowCount-1)*ROW/2;svg.setAttribute('viewBox',`0 0 ${W} ${height}`);
- for(const [title,x] of [['PRODUCER',XP],['INPUT',XI],['FUNCTION',XC],['OUTPUT',XO],['CONSUMERS',1010]])label(title,x,28,'axis');
- inputs.forEach((item,i)=>{const y=y0+i*ROW,src=item.designed,actual=item.actual;
- if(src.address){const id=producerId(src.address);if(id){edge(XP+19,y,XI-78,y);const index=producerIndex(id,src.address.output);bubble(id,XP,y,18,index<0?0:index)}}
- edge(XI+78,y,XC-34,center);
- rect(item.argument+' ← '+(item.name??'None'),XI,y,item.kind==='helper'||item.kind==='variadic'?'helper':src.kind,
-      item.default_comparison?[['Strict mode',item.default_comparison['Strict mode'].label],['Non-strict mode',item.default_comparison['Non-strict mode'].label]]:
-      [['Designed source',src.label],['Actual source',actual.label],['Status',item.comparison]],item.comparison,true)});
- outputs.forEach((item,i)=>{const y=y0+i*ROW;edge(XC+34,center,XO-78,y);
+ const y0=90,inputRows=[],outputRows=[],inputProducers=inputs.map(item=>producerId(item.designed.address));
+ inputs.forEach((item,i)=>inputRows.push(i?inputRows[i-1]+(inputProducers[i-1]&&inputProducers[i]?CIRCLE_SPACING:SPACING):y0));
+ let lastConsumerY=y0;
+ outputs.forEach((item,i)=>{const previous=outputs[i-1],count=Math.min(item.consumers.length,limits.consumers);
+  const y=i?lastConsumerY+(previous.consumers.length&&item.consumers.length?CIRCLE_SPACING:SPACING):y0;
+  outputRows.push(y);lastConsumerY=y+Math.max(0,count-1)*CIRCLE_SPACING;
+  if(item.consumers.length>limits.consumers)lastConsumerY=y+count*CIRCLE_SPACING});
+ const center=(y0+Math.max(inputRows.at(-1)??y0,outputRows.at(-1)??y0))/2;
+ for(const [title,x] of [['PRODUCER',XP],['INPUT',XI],['FUNCTION',XC],['OUTPUT',XO],['CONSUMERS',XS]])label(title,x,28,'axis');
+ inputs.forEach((item,i)=>{const y=inputRows[i],src=item.designed,actual=item.actual;
+ if(src.address){const id=inputProducers[i];if(id){edge(XP+CIRCLE_R,y,XI-78,y);const index=producerIndex(id,src.address.output);bubble(id,XP,y,index<0?0:index)}}
+ edge(XI+78,y,XC-FUNCTION_RX,center);
+ const defaultInput=item.default_value!==null&&item.default_value!==undefined;
+ const rows=defaultInput?[['Default value',item.default_value],['Strict mode',item.default_comparison['Strict mode'].label],['Non-strict mode',item.default_comparison['Non-strict mode'].label],['Indicator',item.comparison==='mismatch'?'Strict and non-strict sources differ':'Strict and non-strict sources agree']]:
+      [['Designed source',src.label],['Actual source',actual.label],['Indicator',item.comparison==='mismatch'?'Designed and Actual sources differ':item.comparison==='unavailable'?'Actual source unavailable':item.comparison]];
+ rect(defaultInput?item.argument+' = '+item.default_value:item.argument+' ← '+(item.name??'None'),XI,y,
+      item.kind==='helper'||item.kind==='variadic'?'helper':src.kind,rows,item.comparison,true)});
+ outputs.forEach((item,i)=>{const y=outputRows[i];edge(XC+FUNCTION_RX,center,XO-78,y);
  rect(item.name,XO,y,'output',[['Address',Object.values(item.address).join('.')],['Produced',item.produced?'Yes':'Not yet'],['Registered consumers',item.consumers.length]],'',false,item.produced);
- if(item.consumers.length){edge(XO+78,y,XS-9,y);item.consumers.slice(0,limits.consumers).forEach((consumer,j)=>bubble(consumer.node_id,XS+j*12,y,7,consumer.registration_index));
- if(item.consumers.length>limits.consumers)label('+'+(item.consumers.length-limits.consumers)+' not shown',1050,y+21,'overflow')}});
+ item.consumers.slice(0,limits.consumers).forEach((consumer,j)=>{const cy=y+j*CIRCLE_SPACING;edge(XO+78,y,XS-CIRCLE_R,cy);bubble(consumer.node_id,XS,cy,consumer.registration_index)});
+ if(item.consumers.length>limits.consumers)label('+'+(item.consumers.length-limits.consumers)+' not shown',XS,y+limits.consumers*CIRCLE_SPACING,'overflow')});
  const currentColor=palette[node.kind]||palette.block;
  const focusGroup=make('g',{tabindex:0,role:'img','aria-label':`Current function ${registration?.name||node.name} in ${node.pipeline}/${node.name}`});
- make('circle',{cx:XC,cy:center,r:34,fill:`var(${currentColor[0]})`,stroke:`var(${currentColor[1]})`,'stroke-width':2},focusGroup);
- label(short(registration?.name||node.name,10),XC,center,'bubble-label',focusGroup);
- label(short(registration?.name||node.name,26),XC,center+56,'caption',focusGroup);
+ make('ellipse',{cx:XC,cy:center,rx:FUNCTION_RX,ry:FUNCTION_RY,fill:`var(${currentColor[0]})`,stroke:`var(${currentColor[1]})`,'stroke-width':2},focusGroup);
+ label(short(registration?.name||node.name,19),XC,center,'object-label',focusGroup);
  tooltip(focusGroup,registration?.name||node.name,[['Function',registration?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Internal block',node.internal_block||'—']]);
- if((registration?.inputs.length||0)>limits.inputs)label('+'+(registration.inputs.length-limits.inputs)+' not shown',XI,height-12,'overflow');
- if((registration?.outputs.length||0)>limits.outputs)label('+'+(registration.outputs.length-limits.outputs)+' not shown',XO,height-12,'overflow');
+ if((registration?.inputs.length||0)>limits.inputs)label('+'+(registration.inputs.length-limits.inputs)+' not shown',XI,(inputRows.at(-1)??y0)+40,'overflow');
+ if((registration?.outputs.length||0)>limits.outputs)label('+'+(registration.outputs.length-limits.outputs)+' not shown',XO,(outputRows.at(-1)??y0)+40,'overflow');
+ focusY=center;resetView();
  const multi=node.kind==='block'&&node.registrations.length>1;prev.hidden=next.hidden=!multi;prev.disabled=!multi||selected.registration_index===0;
  next.disabled=!multi||selected.registration_index===node.registrations.length-1;back.disabled=!history.length;
  indicator.textContent=(registration?.name||node.name)+(multi?` (${selected.registration_index+1}/${node.registrations.length})`:'');
@@ -112,6 +127,16 @@ function render(){host.querySelector('.static-fallback').hidden=true;svg.replace
 back.addEventListener('click',()=>{if(history.length){selected=history.pop();tip.style.display='none';render()}});
 prev.addEventListener('click',()=>{if(selected.registration_index>0){selected={...selected,registration_index:selected.registration_index-1};render()}});
 next.addEventListener('click',()=>{const node=nodes.get(selected.node_id);if(node&&selected.registration_index<node.registrations.length-1){selected={...selected,registration_index:selected.registration_index+1};render()}});
+host.querySelector('.reset-view').addEventListener('click',()=>resetView());
+svg.addEventListener('pointerdown',e=>{if(e.target!==svg||e.button!==0)return;dragging={id:e.pointerId,x:e.clientX,y:e.clientY};svg.classList.add('dragging');tip.style.display='none';e.preventDefault()});
+window.addEventListener('pointermove',e=>{if(!dragging||e.pointerId!==dragging.id)return;const rect=svg.getBoundingClientRect();view.x-=(e.clientX-dragging.x)*view.width/rect.width;view.y-=(e.clientY-dragging.y)*view.height/rect.height;dragging.x=e.clientX;dragging.y=e.clientY;setView()});
+function stopDrag(e){if(dragging&&e.pointerId===dragging.id){dragging=null;svg.classList.remove('dragging')}}
+window.addEventListener('pointerup',stopDrag);window.addEventListener('pointercancel',stopDrag);
+svg.addEventListener('wheel',e=>{e.preventDefault();const rect=svg.getBoundingClientRect(),factor=Math.exp(e.deltaY*0.0015);
+ const width=Math.max(W*0.35,Math.min(W*4,view.width*factor)),scale=width/view.width;
+ const px=(e.clientX-rect.left)/rect.width,py=(e.clientY-rect.top)/rect.height;
+ view.x+=(view.width-width)*px;view.y+=(view.height-view.height*scale)*py;view.width=width;view.height*=scale;setView()
+},{passive:false});
 render();
 })();
 """
@@ -126,7 +151,9 @@ def _static_fallback(model: dict[str, Any]) -> str:
     if registration is None:
         return '<section class="static-fallback"><h3>No function in this node</h3></section>'
     inputs = "".join(
-        "<li>" + html.escape(item["argument"]) + ": " + html.escape(item["designed"]["label"])
+        "<li>" + html.escape(item["argument"])
+        + (" = " + html.escape(item["default_value"]) if item.get("default_value") is not None else "")
+        + ": " + html.escape(item["designed"]["label"])
         + " → " + html.escape(item["actual"]["label"]) + "</li>"
         for item in registration["inputs"][: model["limits"]["inputs"]]
     )
@@ -157,6 +184,7 @@ def render_graph(model: dict[str, Any]) -> str:
         '<div class="panel"><div class="toolbar">'
         '<button class="back" type="button">← Back</button>'
         '<button class="prev" type="button">‹ Previous function</button>'
+        '<button class="reset-view" type="button">Reset view</button>'
         '<span class="indicator"></span><span class="timestamp"></span>'
         '<button class="next" type="button">Next function ›</button></div>'
         '<div class="note">Designed source follows registration; Actual source previews node inspection '
@@ -169,11 +197,13 @@ def render_graph(model: dict[str, Any]) -> str:
         '<span><i style="background:var(--arg);color:var(--arg-line)"></i>Args / kwargs</span>'
         '<span><i style="background:var(--fn);color:var(--fn-line)"></i>Function</span>'
         '<span><i style="background:var(--expr);color:var(--expr-line)"></i>Expression</span>'
-        '<span><i style="background:var(--atom);color:var(--atom-line)"></i>Atom</span></div>'
+        '<span><i style="background:var(--atom);color:var(--atom-line)"></i>Atom</span>'
+        '<span><i style="background:#E24B4A;color:#E24B4A;border-radius:50%"></i>Red dot: sources differ or unavailable</span>'
+        '<span><i style="background:#DBA331;color:#DBA331;border-radius:50%"></i>Amber dot: uncertain source</span></div>'
         '<div class="location"></div><div class="viewport"><svg role="group" '
         'aria-label="Interactive pipeline graph. Use Tab and Enter to navigate nodes."></svg></div>'
-        '<div class="footer">Read-only graph · no artifact materialization · '
-        '32 inputs/outputs and 16 consumers per output shown</div>'
+        '<div class="footer">Drag blank graph space to pan · Scroll over graph to zoom · Reset view to recenter · '
+        'Read-only · 32 inputs/outputs and 16 consumers per output shown</div>'
         f'{_static_fallback(model)}</div><div class="tip" role="tooltip"></div>'
         f'<script type="application/json">{payload}</script><script>{_SCRIPT}</script>'
         '</main></body></html>'

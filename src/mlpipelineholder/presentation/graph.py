@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+from itertools import islice
 from time import perf_counter
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -33,6 +34,35 @@ def _source(kind: str, label: str, *, address: dict[str, str] | None = None, sta
 
 def _output_source(address: dict[str, str]) -> dict[str, Any]:
     return _source("output", ".".join(_key(address)), address=address)
+
+
+def _default_label(value: Any, depth: int = 0) -> str:
+    """Show bounded built-in defaults without calling a user object's repr."""
+    kind = type(value)
+    if kind is str:
+        return repr(value[:64]) + ("…" if len(value) > 64 else "")
+    if kind is bytes:
+        return repr(value[:32]) + ("…" if len(value) > 32 else "")
+    if value is None or kind is bool or kind is float:
+        return repr(value)
+    if kind is int:
+        return str(value) if value.bit_length() <= 256 else "<large int>"
+    if kind in (tuple, list, dict, set, frozenset):
+        if depth >= 2:
+            return f"<{kind.__name__}: {len(value)} items>"
+        if kind is dict:
+            parts = [f"{_default_label(key, depth + 1)}: {_default_label(item, depth + 1)}"
+                     for key, item in islice(value.items(), 4)]
+            opening, closing = "{", "}"
+        else:
+            parts = [_default_label(item, depth + 1) for item in islice(value, 4)]
+            opening, closing = ("[", "]") if kind is list else ("(", ")") if kind is tuple else ("{", "}")
+        if len(value) > 4:
+            parts.append("…")
+        if kind is tuple and len(value) == 1:
+            parts[0] += ","
+        return opening + ", ".join(parts) + closing
+    return f"<{kind.__name__} instance>"
 
 
 def _expression_names(registration: ExpressionRegistration) -> list[str]:
@@ -264,6 +294,7 @@ class _GraphBuilder:
                 "argument": argument, "name": name, "kind": kind,
                 "designed": designed, "actual": actual, "comparison": status,
                 "metadata": None,
+                "default_value": _default_label(default) if kind == "default" else None,
             }
             if kind == "default":
                 non_strict = self._actual_source(

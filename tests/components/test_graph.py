@@ -41,6 +41,19 @@ def take_default(value: int = 10) -> int:
     return value
 
 
+def take_flag_default(flag: int = 10, alpha: int = 1, beta: int = 2) -> int:
+    return flag + alpha + beta
+
+
+class UnrepresentableDefault:
+    def __repr__(self) -> str:
+        raise AssertionError("Graph must not call a user-defined repr")
+
+
+def take_object_default(value: Any = UnrepresentableDefault()) -> Any:
+    return value
+
+
 def produce_many() -> tuple[int, ...]:
     return tuple(range(33))
 
@@ -145,6 +158,7 @@ class GraphModelTests(unittest.TestCase):
             pipeline.add_block("defaults", 1).register_function(take_default, ["out"])
             item = self._registration(pipeline.graph_model("defaults"), "defaults")["inputs"][0]
             self.assertEqual(item["designed"]["kind"], "default")
+            self.assertEqual(item["default_value"], "10")
             self.assertEqual(item["actual"]["kind"], "config")
             self.assertEqual(list(item["default_comparison"]), ["Strict mode", "Non-strict mode"])
             self.assertEqual(item["comparison"], "mismatch")
@@ -152,6 +166,14 @@ class GraphModelTests(unittest.TestCase):
             item = self._registration(pipeline.graph_model("defaults"), "defaults")["inputs"][0]
             self.assertEqual(item["actual"]["kind"], "default")
             self.assertEqual(item["comparison"], "mismatch")
+
+    def test_default_display_is_bounded_and_does_not_run_user_repr(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {}, Path(temp_dir))
+            pipeline.add_block("defaults", 1).register_function(take_object_default, ["out"])
+            item = self._registration(pipeline.graph_model("defaults"), "defaults")["inputs"][0]
+            self.assertEqual(item["default_value"], "<UnrepresentableDefault instance>")
+            self.assertIn("value = &lt;UnrepresentableDefault instance&gt;", pipeline.show_graph("defaults")._repr_html_())
 
     def test_missing_expression_input_is_unavailable_not_an_implicit_default(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -260,6 +282,67 @@ class GraphModelTests(unittest.TestCase):
             self.assertIn('data-producer="produce_value"', result.stdout)
             self.assertIn('data-back="take_default (2/2)"', result.stdout)
             self.assertIn('data-fallback-hidden="true"', result.stdout)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is not installed")
+    def test_browser_layout_tooltip_pan_and_zoom(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            pipeline = PipelineHolder("root", {"flag": 7}, tmp / "project")
+            pipeline.add_block("source", 1).register_function(produce_four, ["value", "unused_a", "unused_b", "unused_c"])
+            for index in range(3):
+                pipeline.add_block(f"consumer_{index}", index + 2).register_function(
+                    consume_value, [f"result_{index}"], param_mapping={"value": "value"}
+                )
+            pipeline.add_block("defaults", 5).register_function(take_flag_default, ["default_result"])
+            script = ("<script>const g=document.querySelector('.mlp-graph'),q=s=>g.querySelector(s),svg=q('svg');"
+                      "const circles=[...svg.querySelectorAll('g.clickable circle')];"
+                      "document.body.dataset.consumerColumn=String(circles.length===3&&circles.every(e=>e.getAttribute('cx')==='1250'));"
+                      "document.body.dataset.consumerRows=String(circles.map(e=>+e.getAttribute('cy')).join(',')==='240,322,404');"
+                      "document.body.dataset.compactOutputs=String([...svg.querySelectorAll('g[role=img] rect')].map(e=>+e.getAttribute('y')+14).join(',')==='90,140,190,240');"
+                      "document.body.dataset.consumerSize=String(circles.every(e=>e.getAttribute('r')==='30')&&q('g[role=img] ellipse').getAttribute('ry')==='32');"
+                      "document.body.dataset.labelsBelow=String([...svg.querySelectorAll('g.clickable')].every(n=>+n.querySelector('text').getAttribute('y')>+n.querySelector('circle').getAttribute('cy')));"
+                      "const first=svg.viewBox.baseVal.width;svg.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,clientX:400,clientY:480,deltaY:-100}));"
+                      "document.body.dataset.zoomed=String(svg.viewBox.baseVal.width<first);"
+                      "svg.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,clientX:400,clientY:480,deltaY:100}));"
+                      "document.body.dataset.zoomedOut=String(Math.abs(svg.viewBox.baseVal.width-first)<0.01);"
+                      "const before=svg.viewBox.baseVal.x;svg.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerId:2,button:0,clientX:50,clientY:400}));"
+                      "window.dispatchEvent(new PointerEvent('pointermove',{pointerId:2,clientX:100,clientY:400}));"
+                      "window.dispatchEvent(new PointerEvent('pointerup',{pointerId:2}));"
+                      "document.body.dataset.panned=String(svg.viewBox.baseVal.x<before);"
+                      "q('.reset-view').click();document.body.dataset.reset=String(svg.viewBox.baseVal.width===first&&svg.viewBox.baseVal.x===0);"
+                      "q('svg .clickable').dispatchEvent(new MouseEvent('click',{bubbles:true}));"
+                      "document.body.dataset.producerCircle=String(!!q('svg .clickable circle')&&!q('svg .clickable ellipse'));"
+                      "const focus=svg.querySelector('g[role=img]:has(ellipse)');"
+                      "document.body.dataset.functionNameInside=String(Math.abs(+focus.querySelector('text').getAttribute('y')-+focus.querySelector('ellipse').getAttribute('cy'))<1);</script>")
+            page = tmp / "graph.html"
+            page.write_text(pipeline.show_graph("source")._repr_html_().replace("</body>", script + "</body>"))
+            result = subprocess.run(
+                ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
+                 "--disable-dev-shm-usage", "--virtual-time-budget=3000", "--dump-dom", page.as_uri()],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-500:])
+            for name in ("consumer-column", "consumer-rows", "compact-outputs", "consumer-size", "labels-below",
+                         "zoomed", "zoomed-out", "panned", "reset", "producer-circle", "function-name-inside"):
+                self.assertIn(f'data-{name}="true"', result.stdout.split("<main", 1)[0], name)
+
+            default_script = ("<script>const g=document.querySelector('.mlp-graph'),svg=g.querySelector('svg'),input=svg.querySelector('g[role=img]');"
+                              "const wrapper=document.createElement('div');wrapper.style.transform='translate(100px,40px) scale(.85)';g.before(wrapper);wrapper.append(g);"
+                              "document.body.dataset.defaultText=String([...g.querySelectorAll('svg .object-label')].some(n=>n.textContent==='flag = 10'));"
+                              "document.body.dataset.compactInputs=String([...svg.querySelectorAll('g[role=img] rect')].slice(0,3).map(n=>+n.getAttribute('y')+14).join(',')==='90,140,190');"
+                              "input.dispatchEvent(new PointerEvent('pointerenter',{bubbles:true,clientX:300,clientY:330}));"
+                              "const tip=g.querySelector('.tip'),r=tip.getBoundingClientRect();"
+                              "document.body.dataset.tipPosition=String(Math.abs(r.left-300)<1&&Math.abs(r.top-330)<1);"
+                              "document.body.dataset.tipValue=String(tip.textContent.includes('Default value: 10')&&tip.textContent.includes('Strict and non-strict sources differ'));</script>")
+            page.write_text(pipeline.show_graph("defaults")._repr_html_().replace("</body>", default_script + "</body>"))
+            result = subprocess.run(
+                ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
+                 "--disable-dev-shm-usage", "--virtual-time-budget=3000", "--dump-dom", page.as_uri()],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-500:])
+            for name in ("default-text", "compact-inputs", "tip-position", "tip-value"):
+                self.assertIn(f'data-{name}="true"', result.stdout.split("<main", 1)[0], name)
 
     def test_graph_apis_no_longer_accept_overrides(self) -> None:
         with TemporaryDirectory() as temp_dir:
