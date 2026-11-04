@@ -232,6 +232,7 @@ class _GraphBuilder:
                      "priority_group": pipeline._priority_group(node.execution_priority),
                      "order": len(self.nodes), "gate": self._gate(node) if is_pipeline else None,
                      "internal_block": block.registration_name if kind == "atom" else None,
+                     "excluded_self_outputs": sorted(block.exclude_self_outputs) if kind != "child" else [],
                      "registrations": registrations, "children": []}
             self.nodes.append(model)
             self.node_by_id[node_id] = model

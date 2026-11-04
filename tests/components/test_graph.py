@@ -175,6 +175,35 @@ class GraphModelTests(unittest.TestCase):
             self.assertEqual(item["default_value"], "<UnrepresentableDefault instance>")
             self.assertIn("value = &lt;UnrepresentableDefault instance&gt;", pipeline.show_graph("defaults")._repr_html_())
 
+    def test_excluded_self_output_uses_upstream_source_in_graph(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {}, Path(temp_dir))
+            pipeline.add_block("source", 1).register_function(produce_value, ["value"])
+            pipeline.add_block("target", 2, exclude_self_outputs={"value"}).register_function(
+                consume_value, ["value"], param_mapping={"value": "value"}
+            )
+            pipeline.run_all()
+            model = pipeline.graph_model("target")
+            node = next(node for node in model["nodes"] if node["name"] == "target")
+            self.assertEqual(node["excluded_self_outputs"], ["value"])
+            item = node["registrations"][0]["inputs"][0]
+            upstream = {"pipeline": "root", "node": "source", "output": "value"}
+            self.assertEqual(item["designed"]["address"], upstream)
+            self.assertEqual(item["actual"]["address"], upstream)
+            source = self._registration(model, "source")
+            self.assertEqual(source["outputs"][0]["consumers"][0]["node_id"], "root/target")
+            self.assertEqual(node["registrations"][0]["outputs"][0]["consumers"], [])
+            self.assertIn("Ignored self-outputs", pipeline.show_graph("target")._repr_html_())
+
+            pipeline.create_atom_child_pipeline(
+                "atom", 3, consume_value, output_variable_names="value",
+                param_mapping={"value": "value"}, exclude_self_outputs=["value"],
+            )
+            atom = next(node for node in pipeline.graph_model("atom")["nodes"] if node["name"] == "atom")
+            self.assertEqual(atom["excluded_self_outputs"], ["value"])
+            self.assertEqual(atom["registrations"][0]["inputs"][0]["designed"]["address"],
+                             {"pipeline": "root", "node": "target", "output": "value"})
+
     def test_missing_expression_input_is_unavailable_not_an_implicit_default(self) -> None:
         with TemporaryDirectory() as temp_dir:
             pipeline = PipelineHolder("root", {}, Path(temp_dir))
@@ -301,6 +330,7 @@ class GraphModelTests(unittest.TestCase):
                       "document.body.dataset.compactOutputs=String([...svg.querySelectorAll('g[role=img] rect')].map(e=>+e.getAttribute('y')+14).join(',')==='90,140,190,240');"
                       "document.body.dataset.consumerSize=String(circles.every(e=>e.getAttribute('r')==='30')&&q('g[role=img] ellipse').getAttribute('ry')==='32');"
                       "document.body.dataset.labelsBelow=String([...svg.querySelectorAll('g.clickable')].every(n=>+n.querySelector('text').getAttribute('y')>+n.querySelector('circle').getAttribute('cy')));"
+                      "const largeHeight=svg.clientHeight;"
                       "const first=svg.viewBox.baseVal.width;svg.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,clientX:400,clientY:480,deltaY:-100}));"
                       "document.body.dataset.zoomed=String(svg.viewBox.baseVal.width<first);"
                       "svg.dispatchEvent(new WheelEvent('wheel',{bubbles:true,cancelable:true,clientX:400,clientY:480,deltaY:100}));"
@@ -313,17 +343,18 @@ class GraphModelTests(unittest.TestCase):
                       "q('svg .clickable').dispatchEvent(new MouseEvent('click',{bubbles:true}));"
                       "document.body.dataset.producerCircle=String(!!q('svg .clickable circle')&&!q('svg .clickable ellipse'));"
                       "const focus=svg.querySelector('g[role=img]:has(ellipse)');"
-                      "document.body.dataset.functionNameInside=String(Math.abs(+focus.querySelector('text').getAttribute('y')-+focus.querySelector('ellipse').getAttribute('cy'))<1);</script>")
+                      "document.body.dataset.functionNameInside=String(Math.abs(+focus.querySelector('text').getAttribute('y')-+focus.querySelector('ellipse').getAttribute('cy'))<1);"
+                      "document.body.dataset.adaptiveHeight=String(largeHeight>svg.clientHeight&&svg.clientHeight===220);</script>")
             page = tmp / "graph.html"
             page.write_text(pipeline.show_graph("source")._repr_html_().replace("</body>", script + "</body>"))
             result = subprocess.run(
                 ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-                 "--disable-dev-shm-usage", "--virtual-time-budget=3000", "--dump-dom", page.as_uri()],
+                 "--disable-dev-shm-usage", "--window-size=1200,900", "--virtual-time-budget=3000", "--dump-dom", page.as_uri()],
                 capture_output=True, text=True, timeout=25,
             )
             self.assertEqual(result.returncode, 0, result.stderr[-500:])
             for name in ("consumer-column", "consumer-rows", "compact-outputs", "consumer-size", "labels-below",
-                         "zoomed", "zoomed-out", "panned", "reset", "producer-circle", "function-name-inside"):
+                         "zoomed", "zoomed-out", "panned", "reset", "producer-circle", "function-name-inside", "adaptive-height"):
                 self.assertIn(f'data-{name}="true"', result.stdout.split("<main", 1)[0], name)
 
             default_script = ("<script>const g=document.querySelector('.mlp-graph'),svg=g.querySelector('svg'),input=svg.querySelector('g[role=img]');"

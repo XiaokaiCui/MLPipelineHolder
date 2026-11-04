@@ -28,7 +28,7 @@ _STYLE = """
 .mlp-graph .legend{display:flex;flex-wrap:wrap;gap:9px 14px;padding:10px 16px;border-bottom:1px solid var(--border);font-size:11px;color:var(--muted)}
 .mlp-graph .legend span{display:inline-flex;align-items:center;gap:5px}.mlp-graph .legend i{width:12px;height:12px;border:1px solid;border-radius:3px}
 .mlp-graph .location{padding:9px 16px;font-weight:650}.mlp-graph .viewport{overflow:hidden;padding:4px 8px 10px}
-.mlp-graph svg{display:block;width:100%;height:720px;touch-action:none;user-select:none;cursor:grab}.mlp-graph svg.dragging{cursor:grabbing}.mlp-graph .edge{fill:none;stroke:var(--line);stroke-width:1.2;opacity:.7;pointer-events:none}
+.mlp-graph svg{display:block;width:100%;height:220px;touch-action:none;user-select:none;cursor:grab}.mlp-graph svg.dragging{cursor:grabbing}.mlp-graph .edge{fill:none;stroke:var(--line);stroke-width:1.2;opacity:.7;pointer-events:none}
 .mlp-graph .axis{font-size:11px;font-weight:700;fill:var(--muted);letter-spacing:.05em;text-anchor:middle;pointer-events:none}
 .mlp-graph .object-label{font-size:12px;font-weight:600;fill:var(--ink);text-anchor:middle;dominant-baseline:middle;pointer-events:none}
 .mlp-graph .caption{font-size:12px;font-weight:700;fill:var(--ink);text-anchor:middle}.mlp-graph .overflow{font-size:12px;fill:var(--muted);text-anchor:middle}
@@ -38,7 +38,7 @@ _STYLE = """
 .mlp-graph .tip{position:absolute;z-index:9999;display:none;max-width:360px;min-width:230px;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:var(--paper);box-shadow:0 8px 25px #0003;pointer-events:none;font-size:12px}
 .mlp-graph .tip.match{background:var(--ok)}.mlp-graph .tip.mismatch,.mlp-graph .tip.unavailable{background:var(--bad)}.mlp-graph .tip.unknown{background:var(--unknown)}
 .mlp-graph .tip strong{display:block;font-size:13px;margin-bottom:6px;overflow-wrap:anywhere}.mlp-graph .tip div{border-top:1px solid var(--border);padding:3px 0;overflow-wrap:anywhere}
-@media(max-width:680px){.mlp-graph{padding:14px}.mlp-graph h2{font-size:21px}.mlp-graph svg{height:520px}}
+@media(max-width:680px){.mlp-graph{padding:14px}.mlp-graph h2{font-size:21px}}
 """
 
 _SCRIPT = r"""
@@ -76,7 +76,7 @@ function bubble(nodeId,x,y,index=0){const node=nodes.get(nodeId);if(!node)return
  const group=make('g',{tabindex:0,role:'button','aria-label':`Focus on ${target?.name||node.name} in ${node.pipeline}/${node.name}`,'class':'clickable'});
  make('circle',{cx:x,cy:y,r:CIRCLE_R,fill:`var(${color[0]})`,stroke:`var(${color[1]})`,'stroke-width':1.5,'stroke-dasharray':node.kind==='child'?'5 4':''},group);
  label(short(target?.name||node.name,20),x,y+47,'caption',group);
- tooltip(group,target?.name||node.name,[['Function',target?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Priority group',node.priority_group],['Kind',node.kind],['Internal block',node.internal_block||'—'],['Gate',node.gate?node.gate.name+' (not evaluated)':'none']]);
+ tooltip(group,target?.name||node.name,[['Function',target?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Priority group',node.priority_group],['Kind',node.kind],['Internal block',node.internal_block||'—'],['Ignored self-outputs',(node.excluded_self_outputs||[]).join(', ')||'none'],['Gate',node.gate?node.gate.name+' (not evaluated)':'none']]);
  group.addEventListener('click',()=>go(nodeId,index));group.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go(nodeId,index)}})}
 function producerId(address){return address?producers.get(address.pipeline+'/'+address.node)||null:null}
 function producerIndex(id,name){return nodes.get(id)?.registrations.findIndex(r=>r.outputs.some(o=>o.name===name))??-1}
@@ -88,7 +88,7 @@ function rect(text,x,y,color,rows,status='',isInput=false,produced=true){const [
  if(isInput&&status!=='match'){make('circle',{cx:x+78,cy:y-14,r:5,fill:status==='unknown'?'#DBA331':'#E24B4A'},group)}
  tooltip(group,text,rows,status);group.addEventListener('pointerdown',()=>group.focus())}
 function render(){host.querySelector('.static-fallback').hidden=true;svg.replaceChildren();const node=nodes.get(selected.node_id);
- if(!node){location.textContent='No registered nodes';indicator.textContent='';back.disabled=true;prev.hidden=next.hidden=true;resetView();return}
+ if(!node){location.textContent='No registered nodes';indicator.textContent='';back.disabled=true;prev.hidden=next.hidden=true;svg.style.height='220px';resetView();return}
  if(node.kind==='child'&&node.children.length){selected={node_id:node.children[0],registration_index:0};render();return}
  const registration=node.registrations[selected.registration_index], inputs=(registration?.inputs||[]).slice(0,limits.inputs), outputs=(registration?.outputs||[]).slice(0,limits.outputs);
  const y0=90,inputRows=[],outputRows=[],inputProducers=inputs.map(item=>producerId(item.designed.address));
@@ -116,9 +116,14 @@ function render(){host.querySelector('.static-fallback').hidden=true;svg.replace
  const focusGroup=make('g',{tabindex:0,role:'img','aria-label':`Current function ${registration?.name||node.name} in ${node.pipeline}/${node.name}`});
  make('ellipse',{cx:XC,cy:center,rx:FUNCTION_RX,ry:FUNCTION_RY,fill:`var(${currentColor[0]})`,stroke:`var(${currentColor[1]})`,'stroke-width':2},focusGroup);
  label(short(registration?.name||node.name,19),XC,center,'object-label',focusGroup);
- tooltip(focusGroup,registration?.name||node.name,[['Function',registration?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Internal block',node.internal_block||'—']]);
+ tooltip(focusGroup,registration?.name||node.name,[['Function',registration?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Internal block',node.internal_block||'—'],['Ignored self-outputs',(node.excluded_self_outputs||[]).join(', ')||'none']]);
  if((registration?.inputs.length||0)>limits.inputs)label('+'+(registration.inputs.length-limits.inputs)+' not shown',XI,(inputRows.at(-1)??y0)+40,'overflow');
  if((registration?.outputs.length||0)>limits.outputs)label('+'+(registration.outputs.length-limits.outputs)+' not shown',XO,(outputRows.at(-1)??y0)+40,'overflow');
+ const contentBottom=Math.max((inputRows.at(-1)??y0)+((registration?.inputs.length||0)>limits.inputs?45:14),
+  lastConsumerY+(outputs.some(item=>item.consumers.length)?55:14),
+  (inputRows.at(-1)??y0)+(inputProducers.at(-1)?55:14),
+  (outputRows.at(-1)??y0)+((registration?.outputs.length||0)>limits.outputs?45:14),center+FUNCTION_RY)+35;
+ svg.style.height=Math.min(720,Math.max(220,contentBottom*svg.clientWidth/W))+'px';
  focusY=center;resetView();
  const multi=node.kind==='block'&&node.registrations.length>1;prev.hidden=next.hidden=!multi;prev.disabled=!multi||selected.registration_index===0;
  next.disabled=!multi||selected.registration_index===node.registrations.length-1;back.disabled=!history.length;
