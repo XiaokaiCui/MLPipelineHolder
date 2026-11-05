@@ -147,8 +147,6 @@ class AtomRegistrationMixin:
         )
 
     def _atom_block_equal(self, old_block: Any, new_block: Any) -> bool:
-        if old_block.description != new_block.description:
-            return False
         if old_block.exclude_self_outputs != new_block.exclude_self_outputs:
             return False
         if old_block.execution_priority != new_block.execution_priority:
@@ -328,10 +326,11 @@ class RegistrationMixin:
             and self._is_execution_block(existing_block)
             and existing_block.execution_priority == execution_priority
             and existing_block.exclude_self_outputs == block.exclude_self_outputs
-            and existing_block.description == block.description
             and len(existing_block.functions) == 1
             and isinstance(existing_block.functions[0], ExpressionRegistration)
         ):
+            if description is not None:
+                existing_block.description = description
             return existing_block
         if conflicts and not forced:
             self.logger.warning(

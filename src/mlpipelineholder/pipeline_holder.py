@@ -294,6 +294,8 @@ class PipelineHolder(
             self._clean_config_baseline = self._copy_definition_config(self._config)
             self._clean_constant_baseline: dict[str, dict[str, Any]] | None = None
             self._clean_baseline_error: str | None = None
+            self._clean_baseline_retryable = False
+            self._clean_baseline_attempts = 0
             self.strict_mode = bool(strict_mode)
             self._suppress_strict_validation = False
             self._invalidation_forbidden = False
@@ -439,6 +441,22 @@ class PipelineHolder(
         if isinstance(node, PipelineHolder):
             raise RegistrationError(f"Registered node '{block_name}' is a child pipeline, not a block")
         return node
+
+    def set_node_description(self, node_name: str, description: str | None) -> None:
+        """Update block or atom graph text without changing its execution state."""
+        if description is not None and not isinstance(description, str):
+            raise RegistrationError("description must be text or None")
+        node = self._get_node_or_raise(node_name)
+        if isinstance(node, PipelineHolder):
+            if (
+                not node._is_atom or len(node.nodes) != 1
+                or not self._is_execution_block(node.nodes[0])
+            ):
+                raise RegistrationError(
+                    f"Node '{node_name}' is not a block or atom pipeline"
+                )
+            node = node.nodes[0]
+        node.description = description
 
     def get_child_pipeline(self, pipeline_name: str) -> "PipelineHolder":
         node = self.nodes_by_name.get(pipeline_name)

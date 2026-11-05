@@ -115,6 +115,8 @@ class ReconstructionMixin:
         # Silently recapturing current values would replace their original baseline.
         pipeline._clean_constant_baseline = saved_baseline
         pipeline._clean_baseline_error = payload.get("clean_baseline_error")
+        pipeline._clean_baseline_retryable = payload.get("clean_baseline_retryable", False)
+        pipeline._clean_baseline_attempts = payload.get("clean_baseline_attempts", 0)
         pipeline._seed = payload.get("seed") if parent is None else None
         pipeline._deterministic_torch = payload.get("deterministic_torch", False) if parent is None else False
         pipeline._recover_baseline_publication(pipeline)

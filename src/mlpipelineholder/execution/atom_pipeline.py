@@ -286,6 +286,8 @@ class AtomPipeline(PipelineHolder):
             and _is_child_pipeline(existing)
             and parent._atom_matches(existing, temp_pipeline)
         ):
+            if description is not None:
+                existing.nodes[0].description = description
             return None
         if forced and existing is not None:
             parent._validate_atom_replacement(

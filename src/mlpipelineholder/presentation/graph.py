@@ -568,7 +568,18 @@ class GraphMixin:
             focus = ""
         if not focus and root.nodes:
             focus = f"{root.full_path()}/{root._sorted_nodes()[0].registration_name}"
-        return builder.build(focus)
+        model = builder.build(focus)
+        if not path_parts:
+            # Preserve the original first-function landing page when the
+            # initial node is a child container. The node buttons still visit
+            # the container itself in root execution order.
+            first = builder.node_by_id.get(focus)
+            while first is not None and first["kind"] == "child" and first["children"]:
+                first = builder.node_by_id[first["children"][0]]
+            if first is not None:
+                model["focus"]["node_id"] = first["id"]
+                model["initial_focus"]["node_id"] = first["id"]
+        return model
 
     def show_graph(self, *path_parts: str) -> PipelineGraphView:
         """Return a standalone graph view, displayable directly in Jupyter."""

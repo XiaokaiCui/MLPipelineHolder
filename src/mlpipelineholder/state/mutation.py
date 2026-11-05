@@ -39,7 +39,6 @@ class MutationMixin:
         torch_load_weights_only: bool = False
 
         def _visible_config_names(self) -> set[str]: ...
-        def _tree_declared_output_names(self) -> set[str]: ...
         def _tree_produced_value_names(self) -> set[str]: ...
         def _tree_constant_names(self) -> set[str]: ...
         def _constant_conflict_names(
@@ -330,43 +329,63 @@ class MutationMixin:
             self.update_value(variable_name, value, copy=copy, verbose=verbose)
             return
         if variable_name in self._incoming_parent_outputs():
-            self._nearest_upstream_produced_owner(variable_name).update_value(
-                variable_name, value, copy=copy, verbose=verbose
+            owner = self._nearest_upstream_produced_owner(variable_name)
+            self._update_upstream_produced_owner(
+                owner, variable_name, value, copy=copy, verbose=verbose
             )
             return
         owner = self._descendant_produced_owner(variable_name)
         if owner is not None:
             owner.update_value(variable_name, value, copy=copy, verbose=verbose)
             return
-        if variable_name in self._tree_declared_output_names():
+        if variable_name in self.list_declared_outputs():
             self._inject_produced_value(variable_name, value, copy=copy, verbose=verbose)
             return
         raise ResolutionError(f"Unknown pipeline value: {variable_name}")
 
     def _nearest_upstream_produced_owner(self, variable_name: str) -> Any:
+        """Return the node that supplies the value visible from this pipeline.
+
+        Priorities are scoped per pipeline, so the cutoff at each ancestor is
+        the priority of the child on the path to ``self``. Only nodes that
+        actually commit the value are considered; merely mirrored or inherited
+        values never become the owner.
+        """
+        child = self
         current = self.parent_pipeline
         while current is not None:
-            winning_child: Any = None
+            boundary = child.execution_priority
+            if boundary is None:
+                break
+            winner: Any = None
             for node in current._sorted_nodes():
-                if node.execution_priority >= self.execution_priority:
+                if node.execution_priority >= boundary:
                     break
-                if (
-                    _is_child_pipeline(node)
-                    and variable_name in node.para_value_dict
-                    and variable_name not in node.manual_values
+                if variable_name in current.producer_outputs.get(
+                    node.registration_name, {}
                 ):
-                    winning_child = node
-            if winning_child is not None:
-                deeper = winning_child._descendant_produced_owner(variable_name)
-                return deeper if deeper is not None else winning_child
-            if (
-                variable_name in current.para_value_dict
-                and variable_name not in current.manual_values
-            ):
-                deeper = current._descendant_produced_owner(variable_name)
-                return deeper if deeper is not None else current
+                    winner = node
+            if winner is not None:
+                return winner
+            child = current
             current = current.parent_pipeline
         raise ResolutionError(f"Unknown produced value owner for: {variable_name}")
+
+    def _update_upstream_produced_owner(
+        self,
+        owner: Any,
+        variable_name: str,
+        value: Any,
+        *,
+        copy: bool,
+        verbose: bool,
+    ) -> None:
+        if _is_child_pipeline(owner):
+            owner.update_value(variable_name, value, copy=copy, verbose=verbose)
+            return
+        owner.parent._replace_local_node_output(
+            owner, variable_name, value, copy=copy, verbose=verbose
+        )
 
     def _descendant_produced_owner(self, variable_name: str) -> Any:
         for node in reversed(self._sorted_nodes()):

@@ -420,8 +420,88 @@ class GraphModelTests(unittest.TestCase):
                 "atom", 2, produce_value, output_variable_names="atom_value",
                 description="Updated description",
             )
-            self.assertIsNot(root.get_child_pipeline("atom"), atom)
+            self.assertIs(root.get_child_pipeline("atom"), atom)
             self.assertEqual(root.get_child_pipeline("atom").nodes[0].description, "Updated description")
+
+    def test_description_updates_preserve_produced_and_downstream_outputs(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = PipelineHolder("root", {}, Path(temp_dir) / "project")
+            root.add_block("source", 1, description="Initial").register_function(produce_value, ["value"])
+            root.add_block("consumer", 2).register_function(consume_value, ["result"])
+            root.create_atom_child_pipeline("atom", 3, produce_value, output_variable_names="atom_value", description="Old")
+            root.run_all()
+            before = (root.get_value("value"), root.get_value("result"), root.get_value("atom_value"))
+            history = len(root.run_history)
+            atom = root.get_child_pipeline("atom")
+
+            root.set_node_description("source", "Updated source")
+            root.set_node_description("atom", "Updated atom")
+            root.create_atom_child_pipeline("atom", 3, produce_value, output_variable_names="atom_value", description="Updated again")
+
+            self.assertIs(root.get_child_pipeline("atom"), atom)
+            self.assertEqual((root.get_value("value"), root.get_value("result"), root.get_value("atom_value")), before)
+            self.assertEqual(len(root.run_history), history)
+            self.assertEqual(root.graph_model("source")["nodes"][0]["description"], "Updated source")
+            self.assertEqual(root.graph_model("atom")["nodes"][2]["description"], "Updated again")
+            bundle = Path(temp_dir) / "updated_bundle"
+            root.save_pipeline(bundle)
+            loaded = PipelineHolder.load_pipeline(bundle, forced_deleting=True, trust_project=True)
+            self.assertEqual(loaded.get_block("source").description, "Updated source")
+            self.assertEqual(loaded.get_child_pipeline("atom").nodes[0].description, "Updated again")
+            with self.assertRaisesRegex(RegistrationError, "description"):
+                root.set_node_description("source", 3)  # pyright: ignore[reportArgumentType]
+            with self.assertRaisesRegex(RegistrationError, "not a block or atom"):
+                child = PipelineHolder("child", {}, Path(temp_dir) / "child")
+                root.add_child_pipeline(child, 4)
+                root.set_node_description("child", "Not supported")
+
+    def test_description_only_expression_reregistration_keeps_outputs(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = PipelineHolder("root", {"base": 2}, Path(temp_dir) / "root")
+            block = root.add_block("expression", 1, description="Before")
+            block.register_expression("value = base + 1")
+            root.run_all()
+            self.assertIs(root.add_block("expression", 1, description="After"), block)
+            block.register_expression("value = base + 1")
+            self.assertEqual(root.get_value("value"), 3)
+            root.add_block("expression", 1)
+            self.assertEqual(block.description, "After")
+
+    def test_child_first_graph_lands_on_function_but_node_buttons_visit_boundary(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            root = PipelineHolder("root", {}, tmp / "root")
+            child = PipelineHolder("child", {}, tmp / "child")
+            child.add_block("inner", 1).register_function(produce_value, ["value"])
+            root.add_child_pipeline(child, 1)
+            model = root.graph_model()
+            self.assertEqual(model["focus"]["node_id"], "root/child/inner")
+            self.assertEqual(model["navigation"], ["root/child", "root/child/inner"])
+            self.assertEqual(root.graph_model("child")["focus"]["node_id"], "root/child")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is not installed")
+    def test_browser_child_first_focus_and_boundary_navigation(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            root = PipelineHolder("root", {}, tmp / "root")
+            child = PipelineHolder("child", {}, tmp / "child")
+            child.add_block("inner", 1).register_function(produce_value, ["value"])
+            root.add_child_pipeline(child, 1)
+            script = ("<script>const g=document.querySelector('.mlp-graph'),q=s=>g.querySelector(s);"
+                      "document.body.dataset.initial=q('.location').textContent;"
+                      "q('.prev-node').click();document.body.dataset.boundary=q('.location').textContent;"
+                      "q('.next-node').click();document.body.dataset.inner=q('.location').textContent;</script>")
+            page = tmp / "graph.html"
+            page.write_text(root.show_graph()._repr_html_().replace("</body>", script + "</body>"))
+            result = subprocess.run(
+                ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
+                 "--disable-dev-shm-usage", "--virtual-time-budget=3000", "--dump-dom", page.as_uri()],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-500:])
+            self.assertIn('data-initial="root/child / inner"', result.stdout)
+            self.assertIn('data-boundary="root / child"', result.stdout)
+            self.assertIn('data-inner="root/child / inner"', result.stdout)
 
     def test_invalid_descriptions_do_not_replace_registered_nodes(self) -> None:
         with TemporaryDirectory() as temp_dir:

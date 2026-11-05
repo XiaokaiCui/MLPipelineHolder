@@ -71,7 +71,8 @@ function tooltip(element,title,rows,status=''){const show=(x,y)=>{tip.replaceChi
  tip.style.left=(left-rect.left)/scaleX+'px';tip.style.top=(top-rect.top)/scaleY+'px'};
  element.addEventListener('pointerenter',e=>show(e.clientX,e.clientY));element.addEventListener('pointermove',e=>show(e.clientX,e.clientY));element.addEventListener('pointerleave',()=>tip.style.display='none');
  element.addEventListener('focus',()=>{if(element.matches(':hover'))return;const rect=element.getBoundingClientRect();show(rect.x+rect.width/2,rect.y+rect.height/2)});element.addEventListener('blur',()=>tip.style.display='none')}
-function go(nodeId,index=0){if(!nodes.has(nodeId))return;
+function go(nodeId,index=0,descend=false){let node=nodes.get(nodeId);if(!node)return;
+ while(descend&&node.kind==='child'&&node.children.length){nodeId=node.children[0];node=nodes.get(nodeId);index=0}
  if(nodeId===selected.node_id&&index===selected.registration_index)return;history.push({...selected});selected={node_id:nodeId,registration_index:index};tip.style.display='none';render()}
 function bubble(nodeId,x,y,index=0){const node=nodes.get(nodeId);if(!node)return;const color=palette[node.kind]||palette.block;
  const target=node.registrations[index];
@@ -79,7 +80,7 @@ function bubble(nodeId,x,y,index=0){const node=nodes.get(nodeId);if(!node)return
  make('circle',{cx:x,cy:y,r:CIRCLE_R,fill:`var(${color[0]})`,stroke:`var(${color[1]})`,'stroke-width':1.5,'stroke-dasharray':node.kind==='child'?'5 4':''},group);
  label(short(target?.name||node.name,20),x,y+47,'caption',group);
  tooltip(group,target?.name||node.name,[['Function',target?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Priority group',node.priority_group],['Kind',node.kind],['Internal block',node.internal_block||'—'],['Ignored self-outputs',(node.excluded_self_outputs||[]).join(', ')||'none'],['Description',node.description||'—'],['Gate',node.gate?node.gate.name+' (not evaluated)':'none']]);
- group.addEventListener('click',()=>go(nodeId,index));group.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go(nodeId,index)}})}
+ group.addEventListener('click',()=>go(nodeId,index,true));group.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go(nodeId,index,true)}})}
 function producerId(address){return address?producers.get(address.pipeline+'/'+address.node)||null:null}
 function producerIndex(id,name){return nodes.get(id)?.registrations.findIndex(r=>r.outputs.some(o=>o.name===name))??-1}
 function edge(x1,y1,x2,y2){make('path',{d:`M${x1} ${y1} L${x2} ${y2}`,class:'edge'})}

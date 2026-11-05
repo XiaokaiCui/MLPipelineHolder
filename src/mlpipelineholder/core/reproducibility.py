@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import os
 import pickle
 import random
@@ -34,6 +35,28 @@ from ..integrations.optuna.support import (
     is_optuna_study,
 )
 from ..state.output_pointers import OutputPointer
+
+
+_MAX_AUTOMATIC_BASELINE_ATTEMPTS = 3
+_TRANSIENT_OS_ERRNOS = frozenset(
+    value
+    for name in (
+        "EIO",
+        "ENOSPC",
+        "EDQUOT",
+        "EAGAIN",
+        "EWOULDBLOCK",
+        "ETIMEDOUT",
+        "EBUSY",
+        "EINTR",
+        "ENOMEM",
+        "EMFILE",
+        "ENFILE",
+        "ESTALE",
+    )
+    if (value := getattr(errno, name, None)) is not None
+)
+_TRANSIENT_SQLITE_CODES = frozenset({5, 6, 7, 10, 13, 15})
 
 
 class _BaselineCaptureError(RegistrationError):
@@ -91,7 +114,10 @@ class ReproducibilityMixin:
         _clean_config_baseline: Any = None
         _clean_constant_baseline: dict[str, dict[str, Any]] | None = None
         _clean_baseline_error: str | None = None
+        _clean_baseline_retryable: bool = False
+        _clean_baseline_attempts: int = 0
         manual_values: dict[str, Any] = {}
+        run_history: list[Any] = []
         logger: Any = None
         artifact_store: Any = None
         project_root: Any = None
@@ -105,6 +131,7 @@ class ReproducibilityMixin:
 
         def _root_pipeline(self) -> Any: ...
         def _iter_attached_pipelines(self) -> list[Any]: ...
+        def full_path(self) -> str: ...
         def _constant_conflict_names(
             self, configs: dict[int, Any] | None = None,
         ) -> set[str]: ...
@@ -379,29 +406,37 @@ class ReproducibilityMixin:
                 [(pipeline, manifest) for pipeline, manifest, _, _ in staged]
             )
             for pipeline, manifest, staging, generation in staged:
-                directory = pipeline._clean_baseline_root
-                if directory.is_symlink():
-                    raise _BaselineCaptureError(
-                        pipeline,
-                        f"Refusing to replace symlinked clean baseline: {directory}",
-                    )
-                generations = directory / "generations"
-                if generations.is_symlink():
-                    raise _BaselineCaptureError(
-                        pipeline,
-                        f"Refusing to use a symlinked baseline generation root: {generations}",
-                    )
-                generations.mkdir(parents=True, exist_ok=True)
-                destination = generations / generation
-                if destination.exists() or destination.is_symlink():
-                    raise _BaselineCaptureError(
-                        pipeline,
-                        f"Baseline generation already exists: {destination}",
-                    )
-                old_manifest = pipeline._clean_constant_baseline
-                os.replace(staging, destination)
-                pipeline._clean_constant_baseline = manifest
-                published.append((pipeline, old_manifest, destination))
+                try:
+                    directory = pipeline._clean_baseline_root
+                    if directory.is_symlink():
+                        raise _BaselineCaptureError(
+                            pipeline,
+                            f"Refusing to replace symlinked clean baseline: {directory}",
+                        )
+                    generations = directory / "generations"
+                    if generations.is_symlink():
+                        raise _BaselineCaptureError(
+                            pipeline,
+                            f"Refusing to use a symlinked baseline generation root: {generations}",
+                        )
+                    generations.mkdir(parents=True, exist_ok=True)
+                    destination = generations / generation
+                    if destination.exists() or destination.is_symlink():
+                        raise _BaselineCaptureError(
+                            pipeline,
+                            f"Baseline generation already exists: {destination}",
+                        )
+                    old_manifest = pipeline._clean_constant_baseline
+                    os.replace(staging, destination)
+                    pipeline._clean_constant_baseline = manifest
+                    published.append((pipeline, old_manifest, destination))
+                except BaseException as exc:
+                    if not hasattr(exc, "pipeline"):
+                        try:
+                            exc._baseline_pipeline = pipeline  # pyright: ignore[reportAttributeAccessIssue]
+                        except Exception:
+                            pass
+                    raise
         except BaseException:
             for pipeline, manifest, destination in reversed(published):
                 if destination.exists():
@@ -432,6 +467,115 @@ class ReproducibilityMixin:
                     f"{sorted(conflicts)}",
                 )
 
+    @staticmethod
+    def _baseline_failure_is_retryable(exc: BaseException) -> bool:
+        """Classify the original failure chain, not the attribution wrapper."""
+        seen: set[int] = set()
+        current: BaseException | None = exc
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            verdict = ReproducibilityMixin._baseline_failure_verdict(current)
+            if verdict is not None:
+                return verdict
+            current = current.__cause__ or current.__context__
+        return False
+
+    @staticmethod
+    def _baseline_failure_verdict(exc: BaseException) -> bool | None:
+        if isinstance(exc, MemoryError):
+            return True
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            return True
+        sqlite_module = sys.modules.get("sqlite3")
+        sqlite_error = (
+            getattr(sqlite_module, "Error", None)
+            if sqlite_module is not None
+            else None
+        )
+        if isinstance(sqlite_error, type) and isinstance(exc, sqlite_error):
+            code = getattr(exc, "sqlite_errorcode", None)
+            if isinstance(code, int):
+                # Extended codes share the primary code in the low byte.
+                return (code & 0xFF) in _TRANSIENT_SQLITE_CODES
+            # Do not classify every OperationalError as transient; inspect
+            # any underlying cause instead.
+            return None
+        if isinstance(exc, OSError):
+            if exc.errno is None:
+                return None
+            return exc.errno in _TRANSIENT_OS_ERRNOS
+        return None
+
+    def _record_automatic_baseline_failure(
+        self, pipeline: Any, exc: BaseException,
+    ) -> bool:
+        attempts = min(
+            pipeline._clean_baseline_attempts + 1,
+            _MAX_AUTOMATIC_BASELINE_ATTEMPTS,
+        )
+        pipeline._clean_baseline_attempts = attempts
+        retryable = (
+            attempts < _MAX_AUTOMATIC_BASELINE_ATTEMPTS
+            and self._baseline_failure_is_retryable(exc)
+        )
+        pipeline._clean_baseline_retryable = retryable
+        message = f"{type(exc).__name__}: {exc}"
+        if attempts >= _MAX_AUTOMATIC_BASELINE_ATTEMPTS:
+            message = f"{message} (automatic baseline retry limit reached)"
+        pipeline._clean_baseline_error = message
+        return retryable
+
+    def _clear_baseline_failure_state(self, pipeline: Any) -> None:
+        pipeline._clean_baseline_error = None
+        pipeline._clean_baseline_retryable = False
+        pipeline._clean_baseline_attempts = 0
+
+    def _log_automatic_baseline_failure(
+        self, pipeline: Any, exc: BaseException, *, retryable: bool,
+    ) -> None:
+        attempts = pipeline._clean_baseline_attempts
+        label = f"'{pipeline.full_path()}'"
+        detail = f"{type(exc).__name__}: {exc}"
+        if attempts >= _MAX_AUTOMATIC_BASELINE_ATTEMPTS:
+            self.logger.warning(
+                f"Automatic constant baseline retries exhausted for {label}; "
+                f"call snapshot_constants() after repairing constants. {detail}"
+            )
+        elif attempts == 1:
+            suffix = (
+                "Will retry on the next execution entry."
+                if retryable
+                else "Call snapshot_constants() after repairing constants."
+            )
+            self.logger.warning(
+                f"Automatic constant baseline unavailable for {label}; ordinary "
+                f"execution continues. {suffix} {detail}"
+            )
+        elif retryable:
+            self.logger.info(
+                f"Retrying automatic constant baseline for {label} "
+                f"(attempt {attempts + 1} of {_MAX_AUTOMATIC_BASELINE_ATTEMPTS}). "
+                f"{detail}"
+            )
+        else:
+            self.logger.warning(
+                f"Automatic constant baseline unavailable for {label}; call "
+                f"snapshot_constants() after repairing constants. {detail}"
+            )
+
+    def _warn_baseline_retry_after_execution(self, pipelines: list[Any]) -> None:
+        changed = [
+            pipeline.full_path()
+            for pipeline in pipelines
+            if pipeline._clean_baseline_attempts > 0 and pipeline.run_history
+        ]
+        if changed:
+            self.logger.warning(
+                "Automatic constant baseline retry succeeded after execution had already "
+                f"run for {', '.join(changed)}; captured values reflect the state at retry "
+                "time and may differ from the values present before execution."
+            )
+
     def _ensure_constant_baselines(self, *, required: bool = False) -> None:
         """Capture missing baselines for the requested scope.
 
@@ -440,6 +584,11 @@ class ReproducibilityMixin:
         capture. A clean start only depends on the state in the pipeline it was
         called on, so a required capture on a child is restricted to that
         subtree and never stages, validates, or marks unrelated pipelines.
+
+        Transient capture failures are retried on later ordinary execution
+        entries within a bounded attempt budget. Permanent failures are not
+        retried automatically. A required clean start retries a transient
+        failure once before rejecting the request.
         """
         root = self._root_pipeline()
         selected = self._iter_attached_pipelines()
@@ -453,48 +602,75 @@ class ReproducibilityMixin:
                     f"'{pipeline.registration_name}': {type(exc).__name__}: {exc}"
                 )
                 pipeline._clean_baseline_error = message
+                pipeline._clean_baseline_retryable = False
                 if required and pipeline in selected:
                     raise RegistrationError(message) from exc
                 self.logger.warning(message)
-        failed = [pipeline for pipeline in selected if pipeline._clean_baseline_error]
-        if failed and required:
+        failed = [
+            pipeline for pipeline in selected
+            if pipeline._clean_baseline_error and pipeline._clean_constant_baseline is None
+        ]
+        blocking = [
+            pipeline for pipeline in failed
+            if not pipeline._clean_baseline_retryable
+            or pipeline._clean_baseline_attempts >= _MAX_AUTOMATIC_BASELINE_ATTEMPTS
+        ]
+        if required and blocking:
             raise RegistrationError(
-                f"Clean baseline unavailable for '{failed[0].registration_name}': "
-                f"{failed[0]._clean_baseline_error}; call snapshot_constants() after repairing constants"
+                f"Clean baseline unavailable for '{blocking[0].registration_name}': "
+                f"{blocking[0]._clean_baseline_error}; call snapshot_constants() after repairing constants"
             )
         pending = [
             pipeline for pipeline in capture_scope
-            if pipeline._clean_constant_baseline is None and pipeline._clean_baseline_error is None
+            if pipeline._clean_constant_baseline is None
+            and pipeline._clean_baseline_attempts < _MAX_AUTOMATIC_BASELINE_ATTEMPTS
+            and (
+                pipeline._clean_baseline_error is None
+                or pipeline._clean_baseline_retryable
+            )
         ]
         if not pending:
             return
-        try:
-            root._capture_constant_baselines(pending)
-        except _BaselineCaptureError as exc:
-            exc.pipeline._clean_baseline_error = str(exc)
-            if required and exc.pipeline in selected:
-                raise RegistrationError(
-                    f"Clean baseline unavailable for '{exc.pipeline.registration_name}': "
-                    f"{exc}; call snapshot_constants() after repairing constants"
-                ) from exc
-            self.logger.warning(
-                "Automatic constant baseline unavailable; ordinary execution continues. "
-                f"Call snapshot_constants() after repairing constants. {exc}"
-            )
-        except Exception as exc:
-            message = f"{type(exc).__name__}: {exc}"
-            if required and self in selected:
-                self._clean_baseline_error = message
-                raise RegistrationError(
-                    f"Clean baseline unavailable: {message}"
-                ) from exc
-            self.logger.warning(
-                "Automatic constant baseline unavailable; ordinary execution continues. "
-                f"Call snapshot_constants() after repairing constants. {message}"
-            )
-        else:
-            for pipeline in pending:
-                pipeline._clean_baseline_error = None
+        attempt_budget = 2 if required else 1
+        for attempt_index in range(attempt_budget):
+            try:
+                root._capture_constant_baselines(pending)
+            except Exception as exc:
+                pipeline = getattr(exc, "pipeline", None) or getattr(
+                    exc, "_baseline_pipeline", None
+                )
+                if pipeline is None:
+                    message = f"{type(exc).__name__}: {exc}"
+                    if required:
+                        self._clean_baseline_error = message
+                        raise RegistrationError(
+                            f"Clean baseline unavailable: {message}"
+                        ) from exc
+                    self.logger.warning(
+                        "Automatic constant baseline unavailable; ordinary execution "
+                        "continues. Call snapshot_constants() after repairing constants. "
+                        f"{message}"
+                    )
+                    return
+                retryable = self._record_automatic_baseline_failure(pipeline, exc)
+                if required:
+                    if not retryable or attempt_index + 1 >= attempt_budget:
+                        raise RegistrationError(
+                            f"Clean baseline unavailable for '{pipeline.registration_name}': "
+                            f"{pipeline._clean_baseline_error}; call snapshot_constants() after repairing constants"
+                        ) from exc
+                    continue
+                self._log_automatic_baseline_failure(pipeline, exc, retryable=retryable)
+                return
+            else:
+                retried = [
+                    pipeline for pipeline in pending
+                    if pipeline._clean_baseline_attempts > 0
+                ]
+                self._warn_baseline_retry_after_execution(retried)
+                for pipeline in pending:
+                    self._clear_baseline_failure_state(pipeline)
+                return
 
     def snapshot_constants(self) -> None:
         """Replace the root tree's automatic constant baseline with current values."""
@@ -503,7 +679,7 @@ class ReproducibilityMixin:
         pipelines = self._iter_attached_pipelines()
         self._capture_constant_baselines(pipelines)
         for pipeline in pipelines:
-            pipeline._clean_baseline_error = None
+            self._clear_baseline_failure_state(pipeline)
 
     def snapshot_config(self) -> None:
         """Replace the definition-time configuration baseline for the root tree.

@@ -108,6 +108,11 @@ def validate_loaded_payload_structure(cls: Any, payload: Any) -> None:
     baseline_error = payload.get("clean_baseline_error")
     if baseline_error is not None and not isinstance(baseline_error, str):
         raise PersistenceError("Saved pipeline has an invalid clean baseline error")
+    if not isinstance(payload.get("clean_baseline_retryable", False), bool):
+        raise PersistenceError("Saved pipeline has an invalid clean baseline retryable flag")
+    attempts = payload.get("clean_baseline_attempts", 0)
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+        raise PersistenceError("Saved pipeline has an invalid clean baseline attempt count")
     baseline = payload.get("clean_constant_baseline")
     if baseline is not None:
         if not isinstance(baseline, dict):
