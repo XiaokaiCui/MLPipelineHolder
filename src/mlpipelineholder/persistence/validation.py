@@ -220,6 +220,12 @@ def validate_loaded_payload_structure(cls: Any, payload: Any) -> None:
                 raise PersistenceError(
                     f"Saved block '{node_payload['registration_name']}' has a non-list 'functions' entry"
                 )
+            if node_payload.get("description") is not None and not isinstance(
+                node_payload["description"], str
+            ):
+                raise PersistenceError(
+                    f"Saved block '{node_payload['registration_name']}' has invalid description"
+                )
             excluded = node_payload.get("exclude_self_outputs", [])
             if not isinstance(excluded, list) or any(
                 not isinstance(name, str) or not name or name == "_" for name in excluded

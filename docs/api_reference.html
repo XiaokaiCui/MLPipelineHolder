@@ -626,7 +626,7 @@ pipeline.refresh_loaded_objects()</pre></div>
 <section class="reference-page" data-section="pipelineholder" data-label="Blocks &amp; child pipelines" aria-labelledby="pipeline-registration">
 <h2 class="section" id="pipeline-registration">Blocks &amp; child pipelines</h2>
 <h4 class="method-name" id="PipelineHolder.add_block">add_block()</h4>
-<div class="sig"><span class="kw">add_block</span>(registration_name: <span class="arg">str</span>, execution_priority: <span class="arg">float</span>, forced: <span class="arg">bool</span> = True, *, exclude_self_outputs: <span class="arg">list[str] | tuple[str, ...] | set[str] | frozenset[str] | None</span> = None) -&gt; <span class="ret">ExecutionBlock | None</span></div>
+<div class="sig"><span class="kw">add_block</span>(registration_name: <span class="arg">str</span>, execution_priority: <span class="arg">float</span>, forced: <span class="arg">bool</span> = True, *, exclude_self_outputs: <span class="arg">list[str] | tuple[str, ...] | set[str] | frozenset[str] | None</span> = None, description: <span class="arg">str | None</span> = None) -&gt; <span class="ret">ExecutionBlock | None</span></div>
 <p>Registers a new execution block. Blocks run in ascending priority order; functions registered inside one block run in parallel and therefore cannot depend on each other's outputs.</p>
 <div class="field-label">Parameters</div>
 <ul class="param-desc">
@@ -634,6 +634,7 @@ pipeline.refresh_loaded_objects()</pre></div>
   <li><code>execution_priority</code>: numeric position in this pipeline. Priorities with the same integer part form an alternative group.</li>
   <li><code>forced</code>: replace a conflicting node by default; pass <code>False</code> to log a warning and return <code>None</code> instead. Replacement may remove the prior node's outputs and invalidate dependent outputs.</li>
   <li><code>exclude_self_outputs</code>: output names whose previous committed values this block must not reuse as inputs during targeted reruns or inspection. An earlier node's same-named output remains visible; other inputs retain normal resolution precedence. Default: empty.</li>
+  <li><code>description</code>: optional plain-text description of this block, persisted with the registration and displayed in the graph panel and node tooltip. HTML is not interpreted.</li>
 </ul>
 <p>Returns the new <code>ExecutionBlock</code>, an identical existing expression block during a forced re-registration, or <code>None</code> when non-strict registration is skipped. Invalid names and strict-mode conflicts raise <code>RegistrationError</code>.</p>
 
@@ -678,7 +679,8 @@ pipeline.add_child_pipeline(child, 2)</pre></div>
   *,
   param_mapping: <span class="arg">dict[str, str | None] | None</span> = None,
   overridden_outputs: <span class="arg">dict[str, tuple[str, str]] | None</span> = None,
-  exclude_self_outputs: <span class="arg">list[str] | tuple[str, ...] | set[str] | frozenset[str] | None</span> = None
+  exclude_self_outputs: <span class="arg">list[str] | tuple[str, ...] | set[str] | frozenset[str] | None</span> = None,
+  description: <span class="arg">str | None</span> = None
 ) -&gt; <span class="ret">None</span>
 </div>
 <p>Builds and attaches a single-function child pipeline around <code>target_function</code>, wiring gate configuration, parameter mapping, positional and keyword arguments, and disk-backed outputs in one call.</p>
@@ -699,6 +701,7 @@ pipeline.add_child_pipeline(child, 2)</pre></div>
   <li><code>param_mapping</code>: preferred keyword-only parameter-to-pipeline-name mapping.</li>
   <li><code>overridden_outputs</code>: current output name to globally-upstream <code>(pipeline_name, node_name)</code> address.</li>
   <li><code>exclude_self_outputs</code>: names of the atom's previous outputs to ignore as its own inputs during targeted reruns or inspection; upstream values with those names remain available.</li>
+  <li><code>description</code>: optional plain-text description stored on the atom's internal block and shown when the atom is selected in the graph. Changing it replaces an existing atom definition.</li>
 </ul>
 <p>The created atom child is <strong>immutable</strong>: after creation, adding blocks, child pipelines, functions, expressions, args/kwargs helpers, gates, or local configuration to it raises <code>RegistrationError</code>; constant values remain mutable. Atom creation always reuses its framework-managed child directory and never prompts for or controls directory cleanup. See <a href="#atompipeline"><code>AtomPipeline</code></a> for the complete list of sealed operations and the full class description.</p>
 <p>An atom owns no configuration. Its <code>config</code>, <code>get_config()</code>, <code>get_config_value()</code>, <code>get_full_config()</code>, and execution-time argument resolution always use the current parent configuration. Call <code>set_config()</code>, <code>set_configs()</code>, <code>update_config()</code>, or <code>update_configs()</code> on the parent; calling any of these methods on the atom raises <code>RegistrationError</code>. Parent configuration changes are runtime state and do not replace an otherwise identical atom during re-registration.</p>
@@ -706,7 +709,7 @@ pipeline.add_child_pipeline(child, 2)</pre></div>
 <p>If the target mutates a disk-backed input in place, that mutation is not persisted automatically. Declare the mutated name as an atom output (and include it in <code>save_to_disk_lst</code> when it should remain disk-backed), or return a new output value explicitly.</p>
 <p>The reserved output marker <code>"_"</code> discards the returned value at that position. It still counts when validating the callable's return annotation and returned tuple/list length, but it is never declared, made visible, persisted, or included in run results. Repeated markers are allowed, for example <code>["_", "o2e_root", "_", "bce"]</code>, and <code>["_"]</code> discards a single return value. Including <code>"_"</code> in <code>save_to_disk_lst</code> raises <code>RegistrationError</code>.</p>
 <p>If the target function cannot be registered, atom creation raises <code>RegistrationError</code> instead of attaching an atom without an executable function. An existing atom with the same name and its outputs remain unchanged.</p>
-<p>Re-calling <code>create_atom_child_pipeline</code> with an identical definition is a <strong>no-op</strong> that keeps the atom and every downstream output intact, even with <code>forced=True</code>. Identical means: same name, priority, gate (config field and expected value), and inner blocks (priorities, functions by identity, outputs, <code>save_to_disk</code>, mappings, args/kwargs helpers, and <code>exclude_self_outputs</code>). Parent configuration values are not part of the atom definition. Any difference in the compared structural fields replaces the atom and always erases its own outputs. Normally it then invalidates from the earliest downstream block that consumes an affected output name; when cascade invalidation is forbidden, those other cached outputs are retained and may therefore be stale.</p>
+<p>Re-calling <code>create_atom_child_pipeline</code> with an identical definition is a <strong>no-op</strong> that keeps the atom and every downstream output intact, even with <code>forced=True</code>. Identical means: same name, priority, gate (config field and expected value), and inner blocks (priorities, functions by identity, outputs, <code>save_to_disk</code>, mappings, args/kwargs helpers, <code>exclude_self_outputs</code>, and <code>description</code>). Parent configuration values are not part of the atom definition. Any difference in the compared structural fields replaces the atom and always erases its own outputs. Normally it then invalidates from the earliest downstream block that consumes an affected output name; when cascade invalidation is forbidden, those other cached outputs are retained and may therefore be stale.</p>
 <p><code>overridden_outputs={"output_name": ("pipeline_name", "node_name")}</code> declares that this atom supersedes the same-named output of an existing globally-upstream block or atom. The pointer is installed only after this atom commits successfully.</p>
 
 <div class="field-label">Returns</div><p><code>None</code>. Creates or replaces a sealed atom; retrieve it with <code>get_child_pipeline(child_name)</code>. Both <code>execution_priority</code> and <code>block_priority</code> must be finite, non-negative real numbers (not bool), validated before directories are created.</p>
@@ -1308,7 +1311,7 @@ child = pipeline.get_child_pipeline("analysis")</pre></div>
 <p>A read-only, function-focused five-column graph of registered producers, ordered inputs, the selected function, ordered outputs and registered consumers. The graph preserves <code>__repr__()</code> and <code>describe_pipeline()</code> as plain-text views.</p>
 <h4 class="method-name" id="PipelineHolder.graph_model">graph_model()</h4>
 <div class="sig"><span class="kw">graph_model</span>(*path_parts: <span class="arg">str</span>) -&gt; <span class="ret">dict[str, Any]</span></div>
-<p>Returns a JSON-serializable snapshot for the root pipeline. With no target, focuses the first registered node. A child path such as <code>("modeling", "train")</code> focuses that descendant. Nodes, registrations and consumer edges are derived from registration structure; source comparison uses currently visible values and the node-inspection resolution precedence without executing code.</p>
+<p>Returns a JSON-serializable snapshot for the root pipeline. With no target, focuses the first registered node. A child path such as <code>("modeling", "train")</code> focuses that descendant. Nodes, registrations and consumer edges are derived from registration structure; source comparison uses currently visible values and the node-inspection resolution precedence without executing code. Each block and atom node includes its optional plain-text <code>description</code>. The <code>navigation</code> list contains every node ID in the root's recursive <code>run_all()</code> registration order, including child boundaries and potential priority-group alternatives; it does not predict gate results.</p>
 <div class="field-label">Parameters</div>
 <ul class="param-desc"><li><code>*path_parts</code>: optional relative path ending at a block, atom or child pipeline.</li></ul>
 <div class="field-label">Returns</div><p>A complete graph model with stable addressed IDs, an ISO-8601 construction timestamp, the current strict-mode setting, registration indexes, source comparisons, and fixed display limits. <code>metadata</code> is <code>None</code> in this version; the graph does not gather type, shape or size data.</p>
@@ -1318,9 +1321,9 @@ child = pipeline.get_child_pipeline("analysis")</pre></div>
 print(model["focus"], model["nodes"][0]["kind"])</pre></div>
 <h4 class="method-name" id="PipelineHolder.show_graph">show_graph()</h4>
 <div class="sig"><span class="kw">show_graph</span>(*path_parts: <span class="arg">str</span>) -&gt; <span class="ret">PipelineGraphView</span></div>
-<p>Builds a standalone HTML/SVG view from <code>graph_model()</code>. Returning the view as the final expression in a Jupyter cell displays it via <code>_repr_html_()</code>; no widget runtime, CDN or optional dependency is required. Hover tips open at the pointer, including inside transformed notebook outputs. Producers and consumers are circles with labels below; the selected function is an oval with its name inside. Rows without adjacent producer or consumer circles use tighter spacing, and the viewport height follows the visible node content up to a 720-pixel cap. Drag blank graph space to pan, scroll over the graph to zoom around the pointer, or use Reset view to recenter. A red dot on an input means sources differ or the Actual source is unavailable (strict versus non-strict sources are compared for a default input); an amber dot means the source is uncertain. If the viewer disables scripts, a static summary remains visible. The renderer never calls back into Python when navigating.</p>
+<p>Builds a standalone HTML/SVG view from <code>graph_model()</code>. Returning the view as the final expression in a Jupyter cell displays it via <code>_repr_html_()</code>; no widget runtime, CDN or optional dependency is required. Previous node and Next node visit every node in the root's recursive <code>run_all()</code> registration order, including child pipeline boundaries and potential gate alternatives. A node's plain-text description is displayed beneath its path and in tooltips. Hover tips open at the pointer, including inside transformed notebook outputs. Producers and consumers are circles with labels below; the selected function is an oval with its name inside. Rows without adjacent producer or consumer circles use tighter spacing, and the viewport height follows the visible node content up to a 720-pixel cap. Drag blank graph space to pan, scroll over the graph to zoom around the pointer, or use Reset view to recenter. A red dot on an input means sources differ or the Actual source is unavailable (strict versus non-strict sources are compared for a default input); an amber dot means the source is uncertain. If the viewer disables scripts, a static summary remains visible. The renderer never calls back into Python when navigating.</p>
 <div class="field-label">Parameters</div><p><code>*path_parts</code> has the same meaning as in <code>graph_model()</code>.</p>
-<div class="field-label">Returns</div><p>A <code>PipelineGraphView</code> with HTML available through <code>view._repr_html_()</code>. Only ordinary multi-function blocks show Previous/Next. The fixed display limits are 32 input rectangles, 32 output rectangles and 16 consumers per output; overflow is labelled <code>+N not shown</code>. The complete model is not truncated.</p>
+<div class="field-label">Returns</div><p>A <code>PipelineGraphView</code> with HTML available through <code>view._repr_html_()</code>. Only ordinary multi-function blocks show Previous/Next function; Previous/Next node are available across the whole tree. The fixed display limits are 32 input rectangles, 32 output rectangles and 16 consumers per output; overflow is labelled <code>+N not shown</code>. The complete model is not truncated.</p>
 <p>Graph construction never executes registered functions, expressions or gate callables, loads disk artifacts, copies large inputs, writes files or populates the inspection cache. Actual sources preview node-inspection resolution from currently committed state, conditional on the target executing; a nested <code>run_block()</code> can subsequently execute upstream work, and a gate can skip the target.</p>
 <div class="example"><div class="example-title">Show in Jupyter or export</div><pre>view = pipeline.show_graph("train")
 view  # display in Jupyter
@@ -1530,7 +1533,8 @@ print(atom.inspect())</pre></div>
   registration_name: <span class="arg">str</span>,
   execution_priority: <span class="arg">float</span>,
   *,
-  exclude_self_outputs: <span class="arg">list[str] | tuple[str, ...] | set[str] | frozenset[str] | None</span> = None
+  exclude_self_outputs: <span class="arg">list[str] | tuple[str, ...] | set[str] | frozenset[str] | None</span> = None,
+  description: <span class="arg">str | None</span> = None
 ) -&gt; <span class="ret">None</span>
 </div>
 <p>Constructed via <a class="anchor" href="#PipelineHolder.add_block"><code>PipelineHolder.add_block()</code></a>; you rarely instantiate it directly.</p>
@@ -1540,6 +1544,7 @@ print(atom.inspect())</pre></div>
   <li><code>registration_name</code>: unique block name within the parent.</li>
   <li><code>execution_priority</code>: numeric position among the parent's immediate nodes. Must be a finite, non-negative real number (not bool).</li>
   <li><code>exclude_self_outputs</code>: optional names of previous block outputs to skip when resolving inputs in targeted runs and inspection.</li>
+  <li><code>description</code>: optional plain-text node description displayed in the graph.</li>
 </ul>
 <div class="field-label">Returns</div><p>A new <code>ExecutionBlock</code>; registering it is normally done through <code>add_block()</code>.</p>
 <div class="example"><div class="example-title">Example</div><pre>from mlpipelineholder import ExecutionBlock

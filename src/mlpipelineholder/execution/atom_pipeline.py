@@ -28,6 +28,11 @@ class AtomPipeline(PipelineHolder):
     _is_atom = True
     _sealed = False
 
+    @property
+    def description(self) -> str | None:
+        """Text attached to this atom's single internal block."""
+        return self.nodes[0].description if self.nodes else None
+
     def inspect(  # pyright: ignore[reportIncompatibleMethodOverride]
         self,
         function_name: str | None = None,
@@ -81,21 +86,23 @@ class AtomPipeline(PipelineHolder):
     def add_block(
         self, registration_name: str, execution_priority: float, forced: bool = True,
         *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        description: str | None = None,
     ) -> Any:
         self._assert_mutable("accept new blocks")
         return super().add_block(
             registration_name, execution_priority, forced=forced,
-            exclude_self_outputs=exclude_self_outputs,
+            exclude_self_outputs=exclude_self_outputs, description=description,
         )
 
     def _add_block_strict(
         self, registration_name: str, execution_priority: float,
         *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        description: str | None = None,
     ) -> Any:
         self._assert_mutable("accept new blocks")
         return super()._add_block_strict(
             registration_name, execution_priority,
-            exclude_self_outputs=exclude_self_outputs,
+            exclude_self_outputs=exclude_self_outputs, description=description,
         )
 
     def add_child_pipeline(
@@ -161,10 +168,13 @@ class AtomPipeline(PipelineHolder):
         param_mapping: dict[str, str | None] | None = None,
         overridden_outputs: dict[str, tuple[str, str]] | None = None,
         exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        description: str | None = None,
     ) -> None:
         """Create and attach an atom child under ``parent``; identical re-creation is a no-op."""
         validate_execution_priority(execution_priority, owner_label="pipeline", allow_none=False)
         validate_execution_priority(block_priority, owner_label="block", allow_none=False)
+        if description is not None and not isinstance(description, str):
+            raise RegistrationError("description must be text or None")
         if parent._is_atom:
             raise RegistrationError(
                 f"Atom pipeline '{parent.registration_name}' is immutable "
@@ -238,7 +248,7 @@ class AtomPipeline(PipelineHolder):
             )
         temp_block = temp_pipeline.add_block(
             f"{child_name}_block", block_priority, forced=forced,
-            exclude_self_outputs=exclude_self_outputs,
+            exclude_self_outputs=exclude_self_outputs, description=description,
         )
         if temp_block is None:
             return None

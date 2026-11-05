@@ -27,14 +27,14 @@ _STYLE = """
 .mlp-graph .indicator{font-weight:650}.mlp-graph .note{padding:10px 16px;border-bottom:1px solid var(--border);color:var(--muted);font-size:12px}.mlp-graph .note.warn{background:var(--unknown);color:var(--ink)}
 .mlp-graph .legend{display:flex;flex-wrap:wrap;gap:9px 14px;padding:10px 16px;border-bottom:1px solid var(--border);font-size:11px;color:var(--muted)}
 .mlp-graph .legend span{display:inline-flex;align-items:center;gap:5px}.mlp-graph .legend i{width:12px;height:12px;border:1px solid;border-radius:3px}
-.mlp-graph .location{padding:9px 16px;font-weight:650}.mlp-graph .viewport{overflow:hidden;padding:4px 8px 10px}
+.mlp-graph .location{padding:9px 16px;font-weight:650}.mlp-graph .description{margin:0;padding:0 16px 12px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink)}.mlp-graph .description[hidden]{display:none}.mlp-graph .viewport{overflow:hidden;padding:4px 8px 10px}
 .mlp-graph svg{display:block;width:100%;height:220px;touch-action:none;user-select:none;cursor:grab}.mlp-graph svg.dragging{cursor:grabbing}.mlp-graph .edge{fill:none;stroke:var(--line);stroke-width:1.2;opacity:.7;pointer-events:none}
 .mlp-graph .axis{font-size:11px;font-weight:700;fill:var(--muted);letter-spacing:.05em;text-anchor:middle;pointer-events:none}
 .mlp-graph .object-label{font-size:12px;font-weight:600;fill:var(--ink);text-anchor:middle;dominant-baseline:middle;pointer-events:none}
 .mlp-graph .caption{font-size:12px;font-weight:700;fill:var(--ink);text-anchor:middle}.mlp-graph .overflow{font-size:12px;fill:var(--muted);text-anchor:middle}
 .mlp-graph .clickable{cursor:pointer}.mlp-graph .clickable:hover circle{stroke-width:3}.mlp-graph .footer{padding:12px 16px;border-top:1px solid var(--border);font-size:12px;color:var(--muted)}
 .mlp-graph .static-fallback{padding:15px;border-top:1px solid var(--border)}.mlp-graph .static-fallback h3{font-size:14px;margin:0 0 7px}
-.mlp-graph .static-fallback li{margin:3px 0;overflow-wrap:anywhere}
+.mlp-graph .static-fallback li{margin:3px 0;overflow-wrap:anywhere}.mlp-graph .static-description{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink)}
 .mlp-graph .tip{position:absolute;z-index:9999;display:none;max-width:360px;min-width:230px;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:var(--paper);box-shadow:0 8px 25px #0003;pointer-events:none;font-size:12px}
 .mlp-graph .tip.match{background:var(--ok)}.mlp-graph .tip.mismatch,.mlp-graph .tip.unavailable{background:var(--bad)}.mlp-graph .tip.unknown{background:var(--unknown)}
 .mlp-graph .tip strong{display:block;font-size:13px;margin-bottom:6px;overflow-wrap:anywhere}.mlp-graph .tip div{border-top:1px solid var(--border);padding:3px 0;overflow-wrap:anywhere}
@@ -46,7 +46,9 @@ _SCRIPT = r"""
 'use strict';
 const host=document.currentScript.closest('.mlp-graph'), model=JSON.parse(host.querySelector('script[type="application/json"]').textContent);
 const svg=host.querySelector('svg'), tip=host.querySelector('.tip'), back=host.querySelector('.back'), prev=host.querySelector('.prev'), next=host.querySelector('.next');
-const indicator=host.querySelector('.indicator'), location=host.querySelector('.location'), limits=model.limits;
+const previousNode=host.querySelector('.prev-node'), nextNode=host.querySelector('.next-node');
+const indicator=host.querySelector('.indicator'), nodePosition=host.querySelector('.node-position'), location=host.querySelector('.location'), description=host.querySelector('.description'), limits=model.limits;
+const traversal=model.navigation||model.nodes.map(node=>node.id);
 const timestamp=host.querySelector('.timestamp');timestamp.textContent='Snapshot: '+new Date(model.generated_at).toLocaleString();
 if(!model.runtime_strict_mode){const banner=host.querySelector('.note');banner.classList.add('warn');banner.textContent='Designed connections use strict-mode registration rules. Actual sources preview the current non-strict pipeline state; gates are not evaluated.'}
 const nodes=new Map(model.nodes.map(node=>[node.id,node]));
@@ -69,14 +71,14 @@ function tooltip(element,title,rows,status=''){const show=(x,y)=>{tip.replaceChi
  tip.style.left=(left-rect.left)/scaleX+'px';tip.style.top=(top-rect.top)/scaleY+'px'};
  element.addEventListener('pointerenter',e=>show(e.clientX,e.clientY));element.addEventListener('pointermove',e=>show(e.clientX,e.clientY));element.addEventListener('pointerleave',()=>tip.style.display='none');
  element.addEventListener('focus',()=>{if(element.matches(':hover'))return;const rect=element.getBoundingClientRect();show(rect.x+rect.width/2,rect.y+rect.height/2)});element.addEventListener('blur',()=>tip.style.display='none')}
-function go(nodeId,index=0){let node=nodes.get(nodeId);if(!node)return;if(node.kind==='child'){nodeId=node.children[0]||node.id;node=nodes.get(nodeId);index=0}
+function go(nodeId,index=0){if(!nodes.has(nodeId))return;
  if(nodeId===selected.node_id&&index===selected.registration_index)return;history.push({...selected});selected={node_id:nodeId,registration_index:index};tip.style.display='none';render()}
 function bubble(nodeId,x,y,index=0){const node=nodes.get(nodeId);if(!node)return;const color=palette[node.kind]||palette.block;
  const target=node.registrations[index];
  const group=make('g',{tabindex:0,role:'button','aria-label':`Focus on ${target?.name||node.name} in ${node.pipeline}/${node.name}`,'class':'clickable'});
  make('circle',{cx:x,cy:y,r:CIRCLE_R,fill:`var(${color[0]})`,stroke:`var(${color[1]})`,'stroke-width':1.5,'stroke-dasharray':node.kind==='child'?'5 4':''},group);
  label(short(target?.name||node.name,20),x,y+47,'caption',group);
- tooltip(group,target?.name||node.name,[['Function',target?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Priority group',node.priority_group],['Kind',node.kind],['Internal block',node.internal_block||'—'],['Ignored self-outputs',(node.excluded_self_outputs||[]).join(', ')||'none'],['Gate',node.gate?node.gate.name+' (not evaluated)':'none']]);
+ tooltip(group,target?.name||node.name,[['Function',target?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Priority group',node.priority_group],['Kind',node.kind],['Internal block',node.internal_block||'—'],['Ignored self-outputs',(node.excluded_self_outputs||[]).join(', ')||'none'],['Description',node.description||'—'],['Gate',node.gate?node.gate.name+' (not evaluated)':'none']]);
  group.addEventListener('click',()=>go(nodeId,index));group.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();go(nodeId,index)}})}
 function producerId(address){return address?producers.get(address.pipeline+'/'+address.node)||null:null}
 function producerIndex(id,name){return nodes.get(id)?.registrations.findIndex(r=>r.outputs.some(o=>o.name===name))??-1}
@@ -88,8 +90,8 @@ function rect(text,x,y,color,rows,status='',isInput=false,produced=true){const [
  if(isInput&&status!=='match'){make('circle',{cx:x+78,cy:y-14,r:5,fill:status==='unknown'?'#DBA331':'#E24B4A'},group)}
  tooltip(group,text,rows,status);group.addEventListener('pointerdown',()=>group.focus())}
 function render(){host.querySelector('.static-fallback').hidden=true;svg.replaceChildren();const node=nodes.get(selected.node_id);
- if(!node){location.textContent='No registered nodes';indicator.textContent='';back.disabled=true;prev.hidden=next.hidden=true;svg.style.height='220px';resetView();return}
- if(node.kind==='child'&&node.children.length){selected={node_id:node.children[0],registration_index:0};render();return}
+ if(!node){location.textContent='No registered nodes';description.hidden=true;indicator.textContent=nodePosition.textContent='';back.disabled=true;previousNode.disabled=nextNode.disabled=true;prev.hidden=next.hidden=true;svg.style.height='220px';resetView();return}
+ description.textContent=node.description||'';description.hidden=!node.description;
  const registration=node.registrations[selected.registration_index], inputs=(registration?.inputs||[]).slice(0,limits.inputs), outputs=(registration?.outputs||[]).slice(0,limits.outputs);
  const y0=90,inputRows=[],outputRows=[],inputProducers=inputs.map(item=>producerId(item.designed.address));
  inputs.forEach((item,i)=>inputRows.push(i?inputRows[i-1]+(inputProducers[i-1]&&inputProducers[i]?CIRCLE_SPACING:SPACING):y0));
@@ -116,7 +118,7 @@ function render(){host.querySelector('.static-fallback').hidden=true;svg.replace
  const focusGroup=make('g',{tabindex:0,role:'img','aria-label':`Current function ${registration?.name||node.name} in ${node.pipeline}/${node.name}`});
  make('ellipse',{cx:XC,cy:center,rx:FUNCTION_RX,ry:FUNCTION_RY,fill:`var(${currentColor[0]})`,stroke:`var(${currentColor[1]})`,'stroke-width':2},focusGroup);
  label(short(registration?.name||node.name,19),XC,center,'object-label',focusGroup);
- tooltip(focusGroup,registration?.name||node.name,[['Function',registration?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Internal block',node.internal_block||'—'],['Ignored self-outputs',(node.excluded_self_outputs||[]).join(', ')||'none']]);
+ tooltip(focusGroup,registration?.name||node.name,[['Function',registration?.name||'—'],['Node',node.name],['Pipeline',node.pipeline],['Priority',node.priority],['Internal block',node.internal_block||'—'],['Ignored self-outputs',(node.excluded_self_outputs||[]).join(', ')||'none'],['Description',node.description||'—']]);
  if((registration?.inputs.length||0)>limits.inputs)label('+'+(registration.inputs.length-limits.inputs)+' not shown',XI,(inputRows.at(-1)??y0)+40,'overflow');
  if((registration?.outputs.length||0)>limits.outputs)label('+'+(registration.outputs.length-limits.outputs)+' not shown',XO,(outputRows.at(-1)??y0)+40,'overflow');
  const contentBottom=Math.max((inputRows.at(-1)??y0)+((registration?.inputs.length||0)>limits.inputs?45:14),
@@ -127,11 +129,15 @@ function render(){host.querySelector('.static-fallback').hidden=true;svg.replace
  focusY=center;resetView();
  const multi=node.kind==='block'&&node.registrations.length>1;prev.hidden=next.hidden=!multi;prev.disabled=!multi||selected.registration_index===0;
  next.disabled=!multi||selected.registration_index===node.registrations.length-1;back.disabled=!history.length;
+ const position=traversal.indexOf(node.id);previousNode.disabled=position<=0;nextNode.disabled=position<0||position>=traversal.length-1;
+ nodePosition.textContent=`Node ${position+1}/${traversal.length}`;
  indicator.textContent=(registration?.name||node.name)+(multi?` (${selected.registration_index+1}/${node.registrations.length})`:'');
  location.textContent=node.pipeline+' / '+node.name+(node.gate?' · gate configured (not evaluated)':'');}
 back.addEventListener('click',()=>{if(history.length){selected=history.pop();tip.style.display='none';render()}});
 prev.addEventListener('click',()=>{if(selected.registration_index>0){selected={...selected,registration_index:selected.registration_index-1};render()}});
 next.addEventListener('click',()=>{const node=nodes.get(selected.node_id);if(node&&selected.registration_index<node.registrations.length-1){selected={...selected,registration_index:selected.registration_index+1};render()}});
+previousNode.addEventListener('click',()=>{const index=traversal.indexOf(selected.node_id);if(index>0)go(traversal[index-1])});
+nextNode.addEventListener('click',()=>{const index=traversal.indexOf(selected.node_id);if(index>=0&&index<traversal.length-1)go(traversal[index+1])});
 host.querySelector('.reset-view').addEventListener('click',()=>resetView());
 svg.addEventListener('pointerdown',e=>{if(e.target!==svg||e.button!==0)return;dragging={id:e.pointerId,x:e.clientX,y:e.clientY};svg.classList.add('dragging');tip.style.display='none';e.preventDefault()});
 window.addEventListener('pointermove',e=>{if(!dragging||e.pointerId!==dragging.id)return;const rect=svg.getBoundingClientRect();view.x-=(e.clientX-dragging.x)*view.width/rect.width;view.y-=(e.clientY-dragging.y)*view.height/rect.height;dragging.x=e.clientX;dragging.y=e.clientY;setView()});
@@ -153,8 +159,12 @@ def _static_fallback(model: dict[str, Any]) -> str:
     if node is None:
         return '<section class="static-fallback"><h3>No registered nodes</h3></section>'
     registration = node["registrations"][model["focus"]["registration_index"]] if node["registrations"] else None
+    description = (
+        '<p class="static-description">' + html.escape(node["description"]) + '</p>'
+        if node.get("description") else ''
+    )
     if registration is None:
-        return '<section class="static-fallback"><h3>No function in this node</h3></section>'
+        return '<section class="static-fallback"><h3>No function in this node</h3>' + description + '</section>'
     inputs = "".join(
         "<li>" + html.escape(item["argument"])
         + (" = " + html.escape(item["default_value"]) if item.get("default_value") is not None else "")
@@ -168,7 +178,7 @@ def _static_fallback(model: dict[str, Any]) -> str:
     return (
         '<section class="static-fallback"><h3>' + html.escape(registration["name"])
         + ' — static source preview</h3><p>Interactive navigation requires scripts in the viewer.</p>'
-        + '<ol>' + inputs + '</ol>'
+        + description + '<ol>' + inputs + '</ol>'
         + (f'<p>+{input_overflow} inputs not shown</p>' if input_overflow else '')
         + '<p>Outputs: ' + outputs + '</p>'
         + (f'<p>+{output_overflow} outputs not shown</p>' if output_overflow else '')
@@ -188,6 +198,9 @@ def render_graph(model: dict[str, Any]) -> str:
         '<p>Registration-led connections with a source-only preview of currently visible inputs.</p>'
         '<div class="panel"><div class="toolbar">'
         '<button class="back" type="button">← Back</button>'
+        '<button class="prev-node" type="button">‹ Previous node</button>'
+        '<span class="node-position"></span>'
+        '<button class="next-node" type="button">Next node ›</button>'
         '<button class="prev" type="button">‹ Previous function</button>'
         '<button class="reset-view" type="button">Reset view</button>'
         '<span class="indicator"></span><span class="timestamp"></span>'
@@ -205,9 +218,9 @@ def render_graph(model: dict[str, Any]) -> str:
         '<span><i style="background:var(--atom);color:var(--atom-line)"></i>Atom</span>'
         '<span><i style="background:#E24B4A;color:#E24B4A;border-radius:50%"></i>Red dot: sources differ or unavailable</span>'
         '<span><i style="background:#DBA331;color:#DBA331;border-radius:50%"></i>Amber dot: uncertain source</span></div>'
-        '<div class="location"></div><div class="viewport"><svg role="group" '
+        '<div class="location"></div><div class="description" hidden></div><div class="viewport"><svg role="group" '
         'aria-label="Interactive pipeline graph. Use Tab and Enter to navigate nodes."></svg></div>'
-        '<div class="footer">Drag blank graph space to pan · Scroll over graph to zoom · Reset view to recenter · '
+        '<div class="footer">Previous/Next node follows root run_all registration order (including potential gate alternatives) · Drag blank graph space to pan · Scroll over graph to zoom · Reset view to recenter · '
         'Read-only · 32 inputs/outputs and 16 consumers per output shown</div>'
         f'{_static_fallback(model)}</div><div class="tip" role="tooltip"></div>'
         f'<script type="application/json">{payload}</script><script>{_SCRIPT}</script>'

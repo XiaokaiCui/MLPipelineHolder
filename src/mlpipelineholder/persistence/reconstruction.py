@@ -146,12 +146,14 @@ class ReconstructionMixin:
                     node_payload["registration_name"],
                     node_payload["execution_priority"],
                     exclude_self_outputs=node_payload.get("exclude_self_outputs", []),
+                    description=node_payload.get("description"),
                 )
                 if block is None:
                     block = pipeline._add_block_strict(
                         node_payload["registration_name"],
                         node_payload["execution_priority"],
                         exclude_self_outputs=node_payload.get("exclude_self_outputs", []),
+                        description=node_payload.get("description"),
                     )
                 for args_payload in node_payload.get("registered_args", []):
                     block.register_args(

@@ -385,6 +385,125 @@ class GraphModelTests(unittest.TestCase):
                 pipeline.show_graph("block", overrides={"value": 1})  # pyright: ignore[reportCallIssue]
             self.assertEqual(pipeline.graph_model("block")["metadata"], None)
 
+    def test_descriptions_round_trip_and_atom_definition_changes(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = PipelineHolder("root", {}, Path(temp_dir) / "project")
+            block = root.add_block("plain", 1, description="First line\n<plain & safe>")
+            block.register_function(produce_value, ["value"])
+            root.create_atom_child_pipeline(
+                "atom", 2, produce_value, output_variable_names="atom_value",
+                description="Atom <safe> & reusable",
+            )
+            atom = root.get_child_pipeline("atom")
+            root.create_atom_child_pipeline(
+                "atom", 2, produce_value, output_variable_names="atom_value",
+                description="Atom <safe> & reusable",
+            )
+            self.assertIs(root.get_child_pipeline("atom"), atom)
+            self.assertEqual(atom.nodes[0].description, "Atom <safe> & reusable")
+
+            model = root.graph_model("plain")
+            self.assertEqual(model["nodes"][0]["description"], "First line\n<plain & safe>")
+            self.assertEqual(model["nodes"][1]["description"], "Atom <safe> & reusable")
+            html = root.show_graph("plain")._repr_html_()
+            self.assertIn("First line\n&lt;plain &amp; safe&gt;", html)
+            self.assertNotIn("<plain & safe>", html)
+
+            bundle = Path(temp_dir) / "bundle"
+            root.save_pipeline(bundle)
+            loaded = PipelineHolder.load_pipeline(bundle, forced_deleting=True, trust_project=True)
+            self.assertEqual(loaded.get_block("plain").description, block.description)
+            self.assertEqual(loaded.get_child_pipeline("atom").nodes[0].description, atom.nodes[0].description)
+            self.assertEqual(loaded.graph_model("atom")["nodes"][1]["description"], atom.nodes[0].description)
+
+            root.create_atom_child_pipeline(
+                "atom", 2, produce_value, output_variable_names="atom_value",
+                description="Updated description",
+            )
+            self.assertIsNot(root.get_child_pipeline("atom"), atom)
+            self.assertEqual(root.get_child_pipeline("atom").nodes[0].description, "Updated description")
+
+    def test_invalid_descriptions_do_not_replace_registered_nodes(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root = PipelineHolder("root", {}, Path(temp_dir) / "project")
+            block = root.add_block("block", 1, description="Keep")
+            with self.assertRaisesRegex(RegistrationError, "description"):
+                root.add_block("block", 1, description=5)  # pyright: ignore[reportArgumentType]
+            self.assertIs(root.get_block("block"), block)
+            root.create_atom_child_pipeline("atom", 2, produce_value, output_variable_names="value", description="Keep")
+            atom = root.get_child_pipeline("atom")
+            with self.assertRaisesRegex(RegistrationError, "description"):
+                root.create_atom_child_pipeline(
+                    "atom", 2, produce_value, output_variable_names="value",
+                    description=5,  # pyright: ignore[reportArgumentType]
+                )
+            self.assertIs(root.get_child_pipeline("atom"), atom)
+
+    def test_navigation_follows_root_run_all_node_traversal(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            root = PipelineHolder("root", {}, tmp / "root")
+            root.add_block("first", 1).register_function(produce_value, ["first_value"])
+            child = PipelineHolder("child", {}, tmp / "child")
+            child.add_block("inner", 1).register_function(produce_value, ["inner_value"])
+            grandchild = PipelineHolder("grandchild", {}, tmp / "grandchild")
+            grandchild.add_block("leaf", 1).register_function(produce_value, ["leaf_value"])
+            child.add_child_pipeline(grandchild, 2)
+            root.add_child_pipeline(child, 2)
+            root.create_atom_child_pipeline("atom", 3, produce_value, output_variable_names="atom_value")
+            root.add_block("alternative_a", 4.1).register_function(produce_value, ["a_value"])
+            root.add_block("alternative_b", 4.2).register_function(produce_value, ["b_value"])
+            root.add_block("empty", 5)
+            expected = [
+                "root/first", "root/child", "root/child/inner",
+                "root/child/grandchild", "root/child/grandchild/leaf", "root/atom",
+                "root/alternative_a", "root/alternative_b", "root/empty",
+            ]
+            self.assertEqual(root.graph_model("child", "inner")["navigation"], expected)
+            self.assertEqual(child.graph_model("inner")["navigation"], expected)
+            self.assertEqual(root.graph_model("child")["focus"]["node_id"], "root/child")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is not installed")
+    def test_browser_node_buttons_visit_child_boundaries_and_descriptions(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp = Path(temp_dir)
+            root = PipelineHolder("root", {}, tmp / "root")
+            root.add_block("first", 1, description="First step").register_function(produce_value, ["first_value"])
+            child = PipelineHolder("child", {}, tmp / "child")
+            child.add_block("inner", 1, description="Inner step").register_function(produce_value, ["inner_value"])
+            root.add_child_pipeline(child, 2)
+            root.create_atom_child_pipeline("atom", 3, produce_value, output_variable_names="atom_value", description="Atom <safe>")
+            root.add_block("last", 4).register_function(produce_value, ["last_value"])
+            script = ("<script>const g=document.querySelector('.mlp-graph'),q=s=>g.querySelector(s);"
+                      "document.body.dataset.first=q('.location').textContent;"
+                      "document.body.dataset.firstDescription=q('.description').textContent;"
+                      "document.body.dataset.firstDisabled=String(q('.prev-node').disabled);"
+                      "q('.next-node').click();document.body.dataset.child=q('.location').textContent;"
+                      "q('.next-node').click();document.body.dataset.inner=q('.location').textContent;"
+                      "q('.next-node').click();document.body.dataset.atom=q('.location').textContent;"
+                      "document.body.dataset.atomDescription=q('.description').textContent;"
+                      "q('.next-node').click();document.body.dataset.last=q('.location').textContent;"
+                      "document.body.dataset.lastDisabled=String(q('.next-node').disabled);"
+                      "q('.prev-node').click();document.body.dataset.previous=q('.location').textContent;"
+                      "document.body.dataset.position=q('.node-position').textContent;</script>")
+            page = tmp / "graph.html"
+            page.write_text(root.show_graph("first")._repr_html_().replace("</body>", script + "</body>"))
+            result = subprocess.run(
+                ["google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
+                 "--disable-dev-shm-usage", "--virtual-time-budget=3000", "--dump-dom", page.as_uri()],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-500:])
+            for attribute, value in (
+                ("first", "root / first"), ("first-description", "First step"),
+                ("first-disabled", "true"), ("child", "root / child"),
+                ("inner", "root/child / inner"), ("atom", "root / atom"),
+                ("atom-description", "Atom &lt;safe&gt;"), ("last", "root / last"),
+                ("last-disabled", "true"), ("previous", "root / atom"),
+                ("position", "Node 4/5"),
+            ):
+                self.assertIn(f'data-{attribute}="{value}"', result.stdout, attribute)
+
     def test_atom_and_child_navigation_and_empty_pipeline(self) -> None:
         with TemporaryDirectory() as temp_dir:
             tmp = Path(temp_dir)

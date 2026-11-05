@@ -75,6 +75,7 @@ class ExecutionBlock:
     def __init__(
         self, parent: PipelineHolder, registration_name: str, execution_priority: float,
         *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        description: str | None = None,
     ) -> None:
         self.parent = parent
         self.registration_name = validate_registration_name(
@@ -92,6 +93,9 @@ class ExecutionBlock:
         ):
             raise RegistrationError("exclude_self_outputs must contain non-empty output names")
         self.exclude_self_outputs: frozenset[str] = frozenset(exclude_self_outputs or ())
+        if description is not None and not isinstance(description, str):
+            raise RegistrationError("description must be text or None")
+        self.description = description
         self.functions: list[FunctionRegistration | ExpressionRegistration] = []
         self.registered_args: dict[str, BlockArgsRegistration] = {}
         self.registered_kwargs: dict[str, BlockKwargsRegistration] = {}

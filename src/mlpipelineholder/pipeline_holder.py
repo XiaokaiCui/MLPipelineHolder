@@ -393,12 +393,13 @@ class PipelineHolder(
     def _create_execution_block(
         self, registration_name: str, execution_priority: float,
         *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        description: str | None = None,
     ) -> Any:
         from .execution.block import ExecutionBlock
 
         return ExecutionBlock(
             self, registration_name, execution_priority,
-            exclude_self_outputs=exclude_self_outputs,
+            exclude_self_outputs=exclude_self_outputs, description=description,
         )
 
     @staticmethod

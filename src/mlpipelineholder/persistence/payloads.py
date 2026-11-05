@@ -544,6 +544,7 @@ class PayloadMixin:
             "registration_name": node.registration_name,
             "execution_priority": node.execution_priority,
             "exclude_self_outputs": sorted(node.exclude_self_outputs),
+            "description": node.description,
             "functions": functions,
             "registered_args": [
                 {"name": registration.name, "ordered_items": registration.ordered_items}

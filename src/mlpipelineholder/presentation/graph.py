@@ -188,6 +188,7 @@ class _GraphBuilder:
                 "runtime_strict_mode": self.root.strict_mode, "reference_mode": "strict",
                 "focus": {"node_id": focus, "registration_index": 0},
                 "initial_focus": {"node_id": focus, "registration_index": 0},
+                "navigation": [node["id"] for node in self.nodes],
                 "metadata": None, "limits": {"inputs": 32, "outputs": 32, "consumers": 16},
                 "nodes": self.nodes, "registrations": registrations,
                 "objects": objects, "edges": edges,
@@ -228,6 +229,7 @@ class _GraphBuilder:
                         ],
                     })
             model = {"id": node_id, "name": node.registration_name, "kind": kind,
+                     "description": block.description if kind != "child" else None,
                      "pipeline": pipeline.full_path(), "priority": node.execution_priority,
                      "priority_group": pipeline._priority_group(node.execution_priority),
                      "order": len(self.nodes), "gate": self._gate(node) if is_pipeline else None,
