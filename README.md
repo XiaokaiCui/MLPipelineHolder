@@ -4,8 +4,6 @@
 
 I originally developed MLPipelineHolder for my own quantitative investing experiments because I found that the available alternatives were either more complex than I needed or not quite flexible enough for active experimentation.
 
-If those are not concerns for you, I would also recommend looking at [Apache Hamilton](https://hamilton.apache.org/) and [Kedro](https://github.com/kedro-org/kedro) if you have not already considered them. They are mature and capable frameworks with different strengths.
-
 If you have similar concerns to mine, however, MLPipelineHolder may be worth trying. It is designed to be adopted at almost any stage of experimentation without requiring you to rebuild your workflow from scratch. In many cases, an existing notebook can be converted into a pipeline-managed structure in less than 30 minutes while keeping most of its original organisation and logic.
 
 The idea is not to force an exploratory notebook into a rigid workflow, but to let you progressively turn the parts that have become mature into stable pipeline stages while keeping configurations, hyperparameters, functions, and pipeline structure easy to experiment with and change.
@@ -61,6 +59,7 @@ MLPipelineHolder organises workflows into explicit execution blocks and nested c
 - Store arbitrary experiment objects in pipeline-managed storage, with logs and results recorded through the built-in logger and persisted alongside the pipeline.
 - Run a registered function or expression with temporary input overrides, inspect its resolved arguments, and explore alternative scenarios without committing the results or invalidating the pipeline.
 - Explore a read-only, interactive function graph with `show_graph("block_name")`, or use `graph_model("block_name")` for source-only provenance data without running functions, gates, or loading disk artifacts.
+- Use a root-level random seed to control randomness across NumPy, PyTorch, and other supported frameworks, while automatic and manual snapshots help ensure consistent, reproducible pipeline execution.
 
 ### Example notebook
 

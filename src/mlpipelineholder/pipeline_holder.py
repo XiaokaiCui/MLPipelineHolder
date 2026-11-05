@@ -94,6 +94,7 @@ from .presentation.graph import GraphMixin
 from .presentation.logger import PipelineLogger
 from .core.configuration import ConfigurationMixin
 from .core.runtime_controls import RuntimeControlsMixin
+from .core.reproducibility import ReproducibilityMixin
 from .core.base import PipelineBase
 from .core.constants import (
     _IMMUTABLE_TYPES,
@@ -163,6 +164,7 @@ class PipelineHolder(
     PrintCaptureMixin,
     ConfigurationMixin,
     RuntimeControlsMixin,
+    ReproducibilityMixin,
     ReconstructionMixin,
     PlaceholderRecoveryMixin,
     ExpressionRuntimeMixin,
@@ -287,6 +289,11 @@ class PipelineHolder(
             self.memory_saving_mode = memory_saving_mode
             self.memory_profile_logging = memory_profile_logging
             self.torch_load_weights_only = bool(torch_load_weights_only)
+            self._seed: int | None = None
+            self._deterministic_torch = False
+            self._clean_config_baseline = self._copy_definition_config(self._config)
+            self._clean_constant_baseline: dict[str, dict[str, Any]] | None = None
+            self._clean_baseline_error: str | None = None
             self.strict_mode = bool(strict_mode)
             self._suppress_strict_validation = False
             self._invalidation_forbidden = False
@@ -385,7 +392,7 @@ class PipelineHolder(
 
     def _create_execution_block(
         self, registration_name: str, execution_priority: float,
-        *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | None = None,
+        *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
     ) -> Any:
         from .execution.block import ExecutionBlock
 
@@ -1303,7 +1310,11 @@ class PipelineHolder(
     ) -> dict[str, Any]:
         if isinstance(node, PipelineBase):
             atom = cast(Any, node)
-            excluded = atom.nodes[0].exclude_self_outputs if atom._is_atom else frozenset()
+            excluded = (
+                atom.nodes[0].exclude_self_outputs
+                if atom._is_atom and atom.nodes
+                else frozenset()
+            )
         else:
             excluded = node.exclude_self_outputs
         materialized = {
