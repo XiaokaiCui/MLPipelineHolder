@@ -1235,26 +1235,13 @@ class PipelineHolder(
         path_parts: tuple[str, ...],
         overrides: dict[str, Any] | None = None,
     ) -> RunRecord:
-        child_name = path_parts[0]
-        child_pipeline = self.get_child_pipeline(child_name)
-        child_priority = child_pipeline.execution_priority
-        if child_priority is None:
-            raise RegistrationError(f"Child pipeline '{child_name}' has no priority")
-        selected = [
-            candidate
-            for candidate in self._sorted_nodes()
-            if candidate.execution_priority < child_priority
-        ]
-        if selected:
-            self._execute_nodes(
-                selected,
-                mode=f"run_block_parent:{child_name}",
-                overrides=overrides,
-                upstream_outputs=self._incoming_parent_outputs(),
-                parent_config=self._ancestor_config_values(),
-                sync_parent_on_completion=False,
-            )
-        return child_pipeline.run_block(*path_parts[1:], overrides=overrides)
+        child_pipeline = self.get_child_pipeline(path_parts[0])
+        record = child_pipeline.run_block(*path_parts[1:], overrides=overrides)
+        # The selected node syncs its immediate parent's mirror. Propagate that
+        # mirror and downstream invalidation through any remaining ancestors
+        # without executing their earlier stages.
+        self._sync_attached_outputs_to_parent()
+        return record
 
     def _run_nested_until(
         self,
@@ -1302,24 +1289,9 @@ class PipelineHolder(
         target_name: str,
         overrides: dict[str, Any] | None = None,
     ) -> RunRecord:
-        child_priority = child_pipeline.execution_priority
-        if child_priority is None:
-            raise RegistrationError(f"Child pipeline '{child_pipeline.registration_name}' has no priority")
-        selected = [
-            candidate
-            for candidate in self._sorted_nodes()
-            if candidate.execution_priority < child_priority
-        ]
-        if selected:
-            self._execute_nodes(
-                selected,
-                mode=f"run_block_parent:{child_pipeline.registration_name}",
-                overrides=overrides,
-                upstream_outputs=self._incoming_parent_outputs(),
-                parent_config=self._ancestor_config_values(),
-                sync_parent_on_completion=False,
-            )
-        return child_pipeline.run_block(target_name, overrides=overrides)
+        record = child_pipeline.run_block(target_name, overrides=overrides)
+        self._sync_attached_outputs_to_parent()
+        return record
 
     def _materialize_previous_node_inputs(
         self,

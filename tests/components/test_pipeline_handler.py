@@ -10,7 +10,7 @@ import shutil
 import sys
 from tempfile import TemporaryDirectory
 import threading
-from typing import NoReturn
+from typing import Any, NoReturn
 import unittest
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -4470,8 +4470,13 @@ class PipelineHandlerTests(unittest.TestCase):
             later.register_function(branch_right, ["right"])
 
             root.add_child_pipeline(child, 70)
-            root.run_block("modeling_pipeline", "predictor_components")
+            root.run_until("setup")
+            parent_runs = len(root.run_history)
+            record = root.run_block("modeling_pipeline", "predictor_components")
 
+            self.assertEqual(record.executed_blocks, ["predictor_components"])
+            self.assertEqual(len(root.run_history), parent_runs)
+            self.assertEqual(root.get_value("seed"), 4)
             self.assertEqual(root.get_value("left"), 14)
             self.assertNotIn("right", root.para_value_dict)
 
