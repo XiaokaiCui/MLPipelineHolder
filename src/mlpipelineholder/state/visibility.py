@@ -103,6 +103,31 @@ class VisibilityMixin:
             outputs.update(node.para_value_dict)
         return outputs
 
+    def _incoming_parent_value_origins(self) -> dict[str, Any]:
+        if self.parent_pipeline is None or self.execution_priority is None:
+            return {}
+        return self.parent_pipeline._visible_value_origins_before_priority(
+            self.execution_priority
+        )
+
+    def _visible_value_origins_before_priority(
+        self, priority: float | None
+    ) -> dict[str, Any]:
+        origins = dict(self._incoming_parent_value_origins())
+        for name in self.manual_values:
+            origins[name] = self
+        if priority is None:
+            return origins
+        for node in self._sorted_nodes():
+            if node.execution_priority >= priority:
+                break
+            for name in self.producer_outputs.get(node.registration_name, {}):
+                origins[name] = None
+            if _is_child_pipeline(node):
+                for name in node.para_value_dict:
+                    origins[name] = node if name in node.manual_values else None
+        return origins
+
     def _incoming_parent_output_names(self) -> set[str]:
         if self.parent_pipeline is None or self.execution_priority is None:
             return set()

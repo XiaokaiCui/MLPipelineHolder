@@ -70,6 +70,7 @@ from .exceptions import (
     ResolutionError,
 )
 from .execution.arguments import ArgumentMixin
+from .execution.context import ConstantInvocationContext, user_code_scope
 from .execution.engine import EngineMixin
 from .execution.inspection import (
     DEFAULT_INSPECTION_MEMORY_SAFETY_MARGIN,
@@ -702,6 +703,12 @@ class PipelineHolder(
     ) -> tuple[str, str | None]:
         if gate.config_field_name is not None:
             try:
+                visible_constants = pipeline._visible_manual_values_before_priority(None)
+                visible_constant_owners = (
+                    pipeline._visible_constant_owners_before_priority(None)
+                )
+                visible_value_origins = pipeline._incoming_parent_value_origins()
+                constant_context = ConstantInvocationContext()
                 value = pipeline._resolve_named_input(
                     gate.config_field_name,
                     gate.registration.function_name,
@@ -713,9 +720,17 @@ class PipelineHolder(
                     set(pipeline._incoming_parent_outputs()).union(
                         pipeline.list_declared_outputs()
                     ),
+                    visible_constants=visible_constants,
+                    visible_constant_owners=visible_constant_owners,
+                    visible_value_origins=visible_value_origins,
+                    constant_context=constant_context,
                 )
-                if value is None or value == gate.expected_value:
+                if value is None:
                     return "pass", None
+                constant_context.mark_exposed()
+                with user_code_scope("execution"):
+                    if value == gate.expected_value:
+                        return "pass", None
                 return "block", None
             except Exception as exc:
                 return "error", f"{type(exc).__name__}: {exc}"

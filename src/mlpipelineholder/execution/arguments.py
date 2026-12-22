@@ -48,6 +48,10 @@ class ArgumentMixin:
         def _visible_constant_owners_before_priority(
             self, priority: float | None
         ) -> dict[str, Any]: ...
+        def _visible_value_origins_before_priority(
+            self, priority: float | None
+        ) -> dict[str, Any]: ...
+        def _incoming_parent_value_origins(self) -> dict[str, Any]: ...
         def _ancestor_constant_owner(self, variable_name: str) -> Any | None: ...
         def _preserve_managed_study_provenance(self, source: Any, target: Any) -> None: ...
         def _log_selected_node(
@@ -100,6 +104,7 @@ class ArgumentMixin:
         block: Any | None = None,
         visible_constants: dict[str, Any] | None = None,
         visible_constant_owners: dict[str, Any] | None = None,
+        visible_value_origins: dict[str, Any] | None = None,
         constant_context: Any | None = None,
     ) -> tuple[list[Any], dict[str, Any], list[str]]:
         defaults = default_map(registration.callable_obj)
@@ -117,12 +122,10 @@ class ArgumentMixin:
             visible_constant_owners = (
                 self._visible_constant_owners_before_priority(block.execution_priority)
             )
-        if visible_constants is not None:
-            visible_outputs = {
-                name: value
-                for name, value in visible_outputs.items()
-                if name not in visible_constants
-            }
+        if block is not None and visible_value_origins is None:
+            visible_value_origins = (
+                self._visible_value_origins_before_priority(block.execution_priority)
+            )
         var_pos_index = next(
             (
                 index
@@ -156,6 +159,7 @@ class ArgumentMixin:
                             declared_output_names,
                             visible_constants=visible_constants,
                             visible_constant_owners=visible_constant_owners,
+                            visible_value_origins=visible_value_origins,
                             constant_context=constant_context,
                         )
                         for item_name in block.registered_args[input_name].ordered_items
@@ -174,6 +178,7 @@ class ArgumentMixin:
                         declared_output_names,
                         visible_constants=visible_constants,
                         visible_constant_owners=visible_constant_owners,
+                        visible_value_origins=visible_value_origins,
                         constant_context=constant_context,
                         allow_missing=True,
                         missing_value=[],
@@ -200,6 +205,7 @@ class ArgumentMixin:
                             declared_output_names,
                             visible_constants=visible_constants,
                             visible_constant_owners=visible_constant_owners,
+                            visible_value_origins=visible_value_origins,
                             constant_context=constant_context,
                         )
                         for key, item_name in block.registered_kwargs[input_name].mapping_dct.items()
@@ -218,6 +224,7 @@ class ArgumentMixin:
                         declared_output_names,
                         visible_constants=visible_constants,
                         visible_constant_owners=visible_constant_owners,
+                        visible_value_origins=visible_value_origins,
                         constant_context=constant_context,
                         allow_missing=True,
                         missing_value={},
@@ -250,6 +257,7 @@ class ArgumentMixin:
                         declared_output_names,
                         visible_constants=visible_constants,
                         visible_constant_owners=visible_constant_owners,
+                        visible_value_origins=visible_value_origins,
                         constant_context=constant_context,
                     )
             elif strict_function_resolution:
@@ -276,6 +284,7 @@ class ArgumentMixin:
                     declared_output_names,
                     visible_constants=visible_constants,
                     visible_constant_owners=visible_constant_owners,
+                    visible_value_origins=visible_value_origins,
                     constant_context=constant_context,
                 )
 
@@ -306,6 +315,7 @@ class ArgumentMixin:
         cache_root_storage: bool = True,
         visible_constants: dict[str, Any] | None = None,
         visible_constant_owners: dict[str, Any] | None = None,
+        visible_value_origins: dict[str, Any] | None = None,
         constant_context: Any | None = None,
         protect_constants: bool = True,
         materialize: bool = True,
@@ -325,6 +335,7 @@ class ArgumentMixin:
             cache_root_storage=cache_root_storage,
             visible_constants=visible_constants,
             visible_constant_owners=visible_constant_owners,
+            visible_value_origins=visible_value_origins,
             constant_context=constant_context,
             protect_constants=protect_constants,
             materialize=materialize,
@@ -348,6 +359,7 @@ class ArgumentMixin:
         cache_root_storage: bool = True,
         visible_constants: dict[str, Any] | None = None,
         visible_constant_owners: dict[str, Any] | None = None,
+        visible_value_origins: dict[str, Any] | None = None,
         constant_context: Any | None = None,
         protect_constants: bool = True,
         same_node_previous_outputs: set[str] | None = None,
@@ -363,6 +375,10 @@ class ArgumentMixin:
             source = ResolutionSource(kind="runtime_override", name=input_name)
         elif input_name in visible_outputs:
             value = visible_outputs[input_name]
+            if visible_value_origins is not None:
+                origin_owner = visible_value_origins.get(input_name)
+                if origin_owner is not None:
+                    constant_owner = origin_owner
             source = ResolutionSource(
                 kind="pipeline_output",
                 name=input_name,

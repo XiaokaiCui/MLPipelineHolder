@@ -2389,11 +2389,12 @@ class ExecutionBlock:
                 self.execution_priority
             )
         )
-        expression_outputs = {
-            name: value
-            for name, value in visible_outputs.items()
-            if name not in visible_constants
-        }
+        visible_value_origins = (
+            self.parent._visible_value_origins_before_priority(
+                self.execution_priority
+            )
+        )
+        expression_outputs = visible_outputs
         constant_context = ConstantInvocationContext()
         namespace = self.parent._build_expression_runtime_namespace()
         input_names = self._effective_expression_input_names(registration)
@@ -2409,6 +2410,7 @@ class ExecutionBlock:
                 declared_output_names,
                 visible_constants=visible_constants,
                 visible_constant_owners=visible_constant_owners,
+                visible_value_origins=visible_value_origins,
                 constant_context=constant_context,
             )
             for input_name in input_names

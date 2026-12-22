@@ -55,7 +55,7 @@ class ConstantInvocationContext:
             result = value
         else:
             result = owner._isolate_constant_value(value, variable_name=name)
-        if (already_isolated or result is not value) and owner._is_mutable_value(result):
+        if (already_isolated or result is not value) and owner._is_constant_mutable_value(result):
             if self._copy_cache is None:
                 self._copy_cache = {}
             self._copy_cache[key] = result

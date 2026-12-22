@@ -43,7 +43,13 @@ class GateBlock:
         visible_outputs: dict[str, Any],
         parent_config: Any | None = None,
     ) -> bool:
+        visible_constants = self.parent._visible_manual_values_before_priority(None)
+        visible_constant_owners = (
+            self.parent._visible_constant_owners_before_priority(None)
+        )
+        visible_value_origins = self.parent._incoming_parent_value_origins()
         if self.config_field_name is not None:
+            constant_context = ConstantInvocationContext()
             value = self.parent._resolve_named_input(
                 self.config_field_name,
                 self.registration.function_name,
@@ -53,26 +59,24 @@ class GateBlock:
                 {},
                 [],
                 set(visible_outputs).union(self.parent.list_declared_outputs()),
+                visible_constants=visible_constants,
+                visible_constant_owners=visible_constant_owners,
+                visible_value_origins=visible_value_origins,
+                constant_context=constant_context,
             )
-            return value == self.expected_value
+            constant_context.mark_exposed()
+            with user_code_scope("execution"):
+                return value == self.expected_value
 
-        visible_constants = self.parent._visible_manual_values_before_priority(None)
-        visible_constant_owners = (
-            self.parent._visible_constant_owners_before_priority(None)
-        )
-        gate_visible_outputs = {
-            name: value
-            for name, value in visible_outputs.items()
-            if name not in visible_constants
-        }
         constant_context = ConstantInvocationContext()
         positional_args, keyword_args, _ = self.parent._prepare_call_arguments(
             self.registration,
             overrides,
-            gate_visible_outputs,
+            visible_outputs,
             parent_config,
             visible_constants=visible_constants,
             visible_constant_owners=visible_constant_owners,
+            visible_value_origins=visible_value_origins,
             constant_context=constant_context,
         )
         constant_context.mark_exposed()
