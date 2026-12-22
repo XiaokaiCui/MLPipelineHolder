@@ -12,6 +12,22 @@ from unittest.mock import patch
 from mlpipelineholder import PersistenceError, PipelineHolder, ResolutionError
 
 
+class MutableLabel:
+    def __init__(self) -> None:
+        self.history: list[int] = []
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+
+def mutate_items_length(values: list[int]) -> int:
+    values.append(3)
+    return len(values)
+
+
 class MutableInt(int):
     pass
 
@@ -61,6 +77,14 @@ class MutableTimezone(tzinfo):
 
     def tzname(self, dt):
         return "mutable"
+
+
+class CallableCarrier:
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __call__(self) -> int:
+        return self.value
 
 
 class MutatingEquality:
@@ -463,6 +487,118 @@ class ConstantIsolationFixTests(unittest.TestCase):
                     for first, second in zip(reverse_model_params, reverse_optimizer_params)
                 )
             )
+
+    def test_root_and_earlier_child_constant_policy_conflicts(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            earlier = PipelineHolder("earlier", {}, Path(tmp) / "earlier")
+            root.set_constant_value("items", [1, 2])
+            earlier.set_constant_value("items", [3, 4], copy=False)
+            root.add_child_pipeline(earlier, 1)
+            root.add_block("consumer", 2).register_function(
+                mutate_items_length,
+                ["size"],
+                param_mapping={"values": "items"},
+            )
+            root.run_all()
+            self.assertEqual(root.get_value("size"), 3)
+            self.assertEqual(root.manual_values["items"], [1, 2])
+            self.assertEqual(earlier.manual_values["items"], [3, 4])
+            self.assertEqual(root._pending_shared_constant_accesses, set())
+            self.assertEqual(earlier._pending_shared_constant_accesses, set())
+
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            earlier = PipelineHolder("earlier", {}, Path(tmp) / "earlier")
+            root.set_constant_value("items", [1, 2], copy=False)
+            earlier.set_constant_value("items", [3, 4])
+            root.add_child_pipeline(earlier, 1)
+            root.add_block("consumer", 2).register_function(
+                mutate_items_length,
+                ["size"],
+                param_mapping={"values": "items"},
+            )
+            root.run_all()
+            self.assertEqual(root.get_value("size"), 3)
+            self.assertEqual(root.manual_values["items"], [1, 2, 3])
+            self.assertEqual(earlier.manual_values["items"], [3, 4])
+
+    def test_pandas_mutable_index_and_column_labels_are_isolated(self) -> None:
+        try:
+            import pandas as pd
+        except ModuleNotFoundError:
+            self.skipTest("pandas is not installed")
+        with TemporaryDirectory() as tmp:
+            pipeline = PipelineHolder("root", {}, Path(tmp))
+            index_label = MutableLabel()
+            column_label = MutableLabel()
+            frame = pd.DataFrame(
+                [[1]],
+                index=[index_label],
+                columns=[column_label],
+            )
+            pipeline.set_constant_value("frame", frame)
+            isolated = pipeline.get_constant_value("frame")
+            self.assertIsNot(isolated.index[0], index_label)
+            self.assertIsNot(isolated.columns[0], column_label)
+            isolated.index[0].history.append(1)
+            isolated.columns[0].history.append(2)
+            self.assertEqual(index_label.history, [])
+            self.assertEqual(column_label.history, [])
+
+    def test_self_referential_series_preserves_identity(self) -> None:
+        try:
+            import pandas as pd
+        except ModuleNotFoundError:
+            self.skipTest("pandas is not installed")
+        with TemporaryDirectory() as tmp:
+            pipeline = PipelineHolder("root", {}, Path(tmp))
+            series = pd.Series([None], dtype=object)
+            series.iat[0] = series
+            pipeline.set_constant_value("series", series)
+            isolated = pipeline.get_constant_value("series")
+            self.assertIs(isolated.iat[0], isolated)
+            self.assertIs(series.iat[0], series)
+
+    def test_partial_with_class_constructor_and_shared_callable_memo(self) -> None:
+        with TemporaryDirectory() as tmp:
+            pipeline = PipelineHolder("root", {}, Path(tmp))
+            convert = functools.partial(float, "1.25")
+            pipeline.set_constant_value("convert", convert)
+            isolated = pipeline.get_constant_value("convert")
+            self.assertEqual(isolated(), 1.25)
+            self.assertIs(isolated.func, float)
+
+            shared = CallableCarrier(5)
+            pipeline.set_constant_value(
+                "pair", {"left": shared, "right": functools.partial(shared)}
+            )
+            pair = pipeline.get_constant_value("pair")
+            self.assertIs(pair["right"].func, pair["left"])
+            self.assertIsNot(pair["left"], shared)
+
+    def test_rebound_builtin_method_identity_and_name_are_verified(self) -> None:
+        with TemporaryDirectory() as tmp:
+            pipeline = PipelineHolder("root", {}, Path(tmp))
+            items = [1, 2]
+            pipeline.set_constant_value("append_item", items.append)
+            isolated = pipeline.get_constant_value("append_item")
+            self.assertIsNot(isolated.__self__, items)
+            self.assertEqual(isolated.__name__, "append")
+            self.assertEqual(isolated.__self__, [1, 2])
+
+    def test_prior_outputs_override_provenance_to_output(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp))
+            root.set_constant_value("value", [1], copy=True)
+            values, origins = root._execution_visible_values_and_origins(
+                2,
+                upstream_outputs={},
+                upstream_origins={},
+                prior_outputs={"value": [9]},
+            )
+            self.assertEqual(values["value"], [9])
+            self.assertIsNone(origins["value"])
 
 
 if __name__ == "__main__":

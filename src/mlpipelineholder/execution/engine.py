@@ -34,6 +34,7 @@ class EngineMixin:
             overrides: dict[str, Any] | None,
             base_visible: dict[str, Any],
             parent_config: Any | None,
+            base_origins: dict[str, Any] | None = None,
         ) -> bool: ...
         def _build_skipped_run_record(self, mode: str) -> RunRecord: ...
         def _invalidate_from_priority(
@@ -49,6 +50,21 @@ class EngineMixin:
             priority: float | None,
             upstream_outputs: dict[str, Any] | None = None,
         ) -> dict[str, Any]: ...
+        def _incoming_parent_value_origins(self) -> dict[str, Any]: ...
+        def _visible_value_origins_before_priority(
+            self,
+            priority: float | None,
+            upstream_outputs: dict[str, Any] | None = None,
+            upstream_origins: dict[str, Any] | None = None,
+        ) -> dict[str, Any]: ...
+        def _execution_visible_values_and_origins(
+            self,
+            priority: float | None,
+            *,
+            upstream_outputs: dict[str, Any] | None,
+            upstream_origins: dict[str, Any] | None,
+            prior_outputs: dict[str, Any] | None = None,
+        ) -> tuple[dict[str, Any], dict[str, Any]]: ...
         def _ancestor_config_values(self) -> dict[str, Any]: ...
         def _execute_nodes(
             self,
@@ -56,6 +72,7 @@ class EngineMixin:
             mode: str,
             overrides: dict[str, Any] | None = None,
             upstream_outputs: dict[str, Any] | None = None,
+            upstream_origins: dict[str, Any] | None = None,
             parent_config: dict[str, Any] | None = None,
             sync_parent_on_completion: bool = True,
             previous_node_outputs: dict[str, dict[str, Any]] | None = None,
@@ -161,6 +178,7 @@ class EngineMixin:
                 overrides,
                 self._incoming_parent_outputs(),
                 self._ancestor_config_values(),
+                self._incoming_parent_value_origins(),
             ):
                 return self._build_skipped_run_record("run_all")
             if not clean_start and self.nodes:
@@ -170,6 +188,7 @@ class EngineMixin:
                 mode="run_all",
                 overrides=overrides,
                 upstream_outputs=self._incoming_parent_outputs(),
+                upstream_origins=self._incoming_parent_value_origins(),
                 parent_config=self._ancestor_config_values(),
             )[0]
             if clean_start and record.status == "skipped":
@@ -192,6 +211,7 @@ class EngineMixin:
             overrides,
             self._incoming_parent_outputs(),
             self._ancestor_config_values(),
+            self._incoming_parent_value_origins(),
         ):
             return self._build_skipped_run_record(f"run_until:{node.registration_name}")
         (
@@ -211,6 +231,7 @@ class EngineMixin:
             mode=f"run_until:{node.registration_name}",
             overrides=overrides,
             upstream_outputs=self._incoming_parent_outputs(),
+            upstream_origins=self._incoming_parent_value_origins(),
             parent_config=self._ancestor_config_values(),
         )[0]
 
@@ -224,6 +245,7 @@ class EngineMixin:
             overrides,
             self._visible_outputs_before_priority(node.execution_priority),
             self._ancestor_config_values(),
+            self._visible_value_origins_before_priority(node.execution_priority),
         ):
             return self._build_skipped_run_record(f"run_from:{node.registration_name}")
         snapshot = self._snapshot_runtime_state()
@@ -243,6 +265,7 @@ class EngineMixin:
             mode=f"run_from:{node.registration_name}",
             overrides=overrides,
             upstream_outputs=self._visible_outputs_before_priority(node.execution_priority),
+            upstream_origins=self._visible_value_origins_before_priority(node.execution_priority),
             parent_config=self._ancestor_config_values(),
             previous_node_outputs={node.registration_name: previous_outputs},
         )[0]
@@ -257,6 +280,7 @@ class EngineMixin:
             overrides,
             self._visible_outputs_before_priority(node.execution_priority),
             self._ancestor_config_values(),
+            self._visible_value_origins_before_priority(node.execution_priority),
         ):
             return self._build_skipped_run_record(f"run_block:{node.registration_name}")
         snapshot = self._snapshot_runtime_state()
@@ -272,6 +296,7 @@ class EngineMixin:
             mode=f"run_block:{node.registration_name}",
             overrides=overrides,
             upstream_outputs=self._visible_outputs_before_priority(node.execution_priority),
+            upstream_origins=self._visible_value_origins_before_priority(node.execution_priority),
             parent_config=self._ancestor_config_values(),
             previous_node_outputs={node.registration_name: previous_outputs},
         )[0]
@@ -282,6 +307,7 @@ class EngineMixin:
         mode: str,
         overrides: dict[str, Any] | None = None,
         upstream_outputs: dict[str, Any] | None = None,
+        upstream_origins: dict[str, Any] | None = None,
         parent_config: dict[str, Any] | None = None,
         sync_parent_on_completion: bool = True,
         previous_node_outputs: dict[str, dict[str, Any]] | None = None,
@@ -300,12 +326,19 @@ class EngineMixin:
         self.logger.info(f"Starting {mode} with run_id={run_id}")
 
         base_visible = dict(upstream_outputs or {})
+        if upstream_origins is not None:
+            base_origins = dict(upstream_origins)
+        elif upstream_outputs is None:
+            base_origins = dict(self._incoming_parent_value_origins())
+        else:
+            base_origins = {name: None for name in base_visible}
         executed_priority_groups: set[int] = set()
         try:
             if self.gate_block is not None and not self.gate_block.evaluate(
                 overrides or {},
                 base_visible,
                 parent_config or {},
+                visible_value_origins=base_origins,
             ):
                 skipped_outputs = {
                     output_name: None
@@ -356,14 +389,15 @@ class EngineMixin:
                     self._rebuild_visible_state(upstream_outputs)
                     self._delete_artifacts_from_outputs(removed_node_outputs)
                     continue
-                visible_outputs = self._visible_outputs_before_priority(
-                    node.execution_priority,
-                    upstream_outputs=upstream_outputs,
-                )
-                visible_outputs.update(self.manual_values)
                 prior_outputs = (previous_node_outputs or {}).get(node.registration_name)
-                if prior_outputs:
-                    visible_outputs = dict(visible_outputs) | prior_outputs
+                visible_outputs, visible_origins = (
+                    self._execution_visible_values_and_origins(
+                        node.execution_priority,
+                        upstream_outputs=upstream_outputs,
+                        upstream_origins=upstream_origins,
+                        prior_outputs=prior_outputs,
+                    )
+                )
                 node_executed = True
                 if _is_child_pipeline(node):
                     child_run_record, produced_outputs = node._execute_nodes(
@@ -371,6 +405,7 @@ class EngineMixin:
                         mode=f"run_child:{node.registration_name}",
                         overrides=overrides,
                         upstream_outputs=visible_outputs,
+                        upstream_origins=visible_origins,
                         parent_config=self.get_full_config(),
                         sync_parent_on_completion=False,
                     )
@@ -381,6 +416,7 @@ class EngineMixin:
                         visible_outputs,
                         overrides=overrides,
                         parent_config=parent_config or {},
+                        visible_value_origins=visible_origins,
                     )
                 self._commit_node_outputs(node, produced_outputs, upstream_outputs)
                 if self.memory_profile_logging and not _is_child_pipeline(node):

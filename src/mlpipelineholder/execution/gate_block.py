@@ -42,12 +42,15 @@ class GateBlock:
         overrides: dict[str, Any],
         visible_outputs: dict[str, Any],
         parent_config: Any | None = None,
+        *,
+        visible_value_origins: dict[str, Any] | None = None,
     ) -> bool:
         visible_constants = self.parent._visible_manual_values_before_priority(None)
         visible_constant_owners = (
             self.parent._visible_constant_owners_before_priority(None)
         )
-        visible_value_origins = self.parent._incoming_parent_value_origins()
+        if visible_value_origins is None:
+            visible_value_origins = self.parent._incoming_parent_value_origins()
         if self.config_field_name is not None:
             constant_context = ConstantInvocationContext()
             value = self.parent._resolve_named_input(

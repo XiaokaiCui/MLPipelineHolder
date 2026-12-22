@@ -859,6 +859,139 @@ class ValueAccessMixin:
         return isolated
 
     @classmethod
+    def _copy_pandas_index_isolated(
+        cls,
+        index: Any,
+        pd: Any,
+        *,
+        variable_name: str | None,
+        memo: dict[int, Any],
+        active: set[int],
+    ) -> Any:
+        index_id = id(index)
+        if index_id in memo:
+            return memo[index_id]
+        if not type(index).__module__.startswith("pandas"):
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"pandas index type '{type(index).__name__}' cannot be isolated safely",
+            )
+        if index_id in active:
+            raise cls._constant_isolation_error(
+                variable_name,
+                "cyclic pandas index references cannot be isolated safely",
+            )
+        active.add(index_id)
+        try:
+            if type(index) is pd.MultiIndex:
+                levels = [
+                    cls._copy_pandas_index_isolated(
+                        level,
+                        pd,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for level in index.levels
+                ]
+                names = tuple(
+                    cls._isolate_constant_recursive(
+                        name,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for name in index.names
+                )
+                if all(
+                    copied is original
+                    for copied, original in zip(levels, index.levels)
+                ) and all(copied is original for copied, original in zip(names, index.names)):
+                    result = index.copy(deep=False)
+                else:
+                    result = pd.MultiIndex(
+                        levels=levels,
+                        codes=[code.copy() for code in index.codes],
+                        names=list(names),
+                        sortorder=index.sortorder,
+                        verify_integrity=False,
+                    )
+                memo[index_id] = result
+                return result
+            copied_name = cls._isolate_constant_recursive(
+                index.name,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            if type(index) is pd.RangeIndex:
+                if copied_name is index.name:
+                    result = index.copy(deep=False)
+                else:
+                    result = pd.RangeIndex(
+                        index.start,
+                        index.stop,
+                        index.step,
+                        name=copied_name,
+                    )
+                memo[index_id] = result
+                return result
+            if type(index) is pd.CategoricalIndex:
+                categories = cls._copy_pandas_index_isolated(
+                    index.categories,
+                    pd,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+                copied_codes = index.codes.copy()
+                result = pd.CategoricalIndex.from_codes(
+                    copied_codes,
+                    categories=categories,
+                    ordered=index.ordered,
+                    name=copied_name,
+                )
+                memo[index_id] = result
+                return result
+            if index.dtype == object:
+                if type(index) is not pd.Index:
+                    raise cls._constant_isolation_error(
+                        variable_name,
+                        f"object pandas index type '{type(index).__name__}' cannot be isolated safely",
+                    )
+                labels = [
+                    cls._isolate_constant_recursive(
+                        label,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for label in index.tolist()
+                ]
+                if all(
+                    copied is original
+                    for copied, original in zip(labels, index.tolist())
+                ) and copied_name is index.name:
+                    result = index.copy(deep=False)
+                else:
+                    result = pd.Index(
+                        labels,
+                        name=copied_name,
+                        dtype=index.dtype,
+                        tupleize_cols=False,
+                    )
+                memo[index_id] = result
+                return result
+            if copied_name is index.name:
+                result = index.copy(deep=False)
+            else:
+                result = index.rename(copied_name)
+            memo[index_id] = result
+            return result
+        finally:
+            active.discard(index_id)
+
+    @classmethod
     def _copy_pandas_isolated(
         cls,
         value: Any,
@@ -873,22 +1006,24 @@ class ValueAccessMixin:
             result = value.copy(deep=True)
             memo[value_id] = result
             if value.dtype == object:
-                copied_values = [
-                    cls._isolate_constant_recursive(
-                        item,
+                for row_index in range(len(value)):
+                    original = value.iat[row_index]
+                    copied = cls._isolate_constant_recursive(
+                        original,
                         variable_name=variable_name,
                         memo=memo,
                         active=active,
                     )
-                    for item in value.tolist()
-                ]
-                result = pd.Series(
-                    copied_values,
-                    index=result.index,
-                    name=result.name,
-                    dtype=object,
-                )
-                memo[value_id] = result
+                    if copied is not original:
+                        result.iat[row_index] = copied
+            copied_index = cls._copy_pandas_index_isolated(
+                value.index,
+                pd,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            result.index = copied_index
             copied_name = cls._isolate_constant_recursive(
                 value.name,
                 variable_name=variable_name,
@@ -911,23 +1046,32 @@ class ValueAccessMixin:
             memo[value_id] = result
             for column_index in range(value.shape[1]):
                 if value.dtypes.iloc[column_index] == object:
-                    copied_values = [
-                        cls._isolate_constant_recursive(
-                            value.iat[row_index, column_index],
+                    for row_index in range(value.shape[0]):
+                        original = value.iat[row_index, column_index]
+                        copied = cls._isolate_constant_recursive(
+                            original,
                             variable_name=variable_name,
                             memo=memo,
                             active=active,
                         )
-                        for row_index in range(value.shape[0])
-                    ]
-                    result.isetitem(
-                        column_index,
-                        pd.Series(
-                            copied_values,
-                            index=result.index,
-                            dtype=object,
-                        ),
-                    )
+                        if copied is not original:
+                            result.iat[row_index, column_index] = copied
+            copied_index = cls._copy_pandas_index_isolated(
+                value.index,
+                pd,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            copied_columns = cls._copy_pandas_index_isolated(
+                value.columns,
+                pd,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            result.index = copied_index
+            result.columns = copied_columns
             attrs = getattr(value, "attrs", None)
             if isinstance(attrs, dict):
                 copied_attrs = cls._isolate_constant_recursive(
@@ -1082,7 +1226,11 @@ class ValueAccessMixin:
                     "bound built-in callable does not expose a method name",
                 )
             rebound = getattr(isolated_owner, method_name, None)
-            if not callable(rebound):
+            if (
+                not callable(rebound)
+                or getattr(rebound, "__self__", None) is not isolated_owner
+                or getattr(rebound, "__name__", None) != method_name
+            ):
                 raise cls._constant_isolation_error(
                     variable_name,
                     f"bound built-in method '{method_name}' could not be rebound to the isolated owner",
@@ -1134,7 +1282,7 @@ class ValueAccessMixin:
                 )
             active.add(id(value))
             try:
-                isolated_function = cls._isolate_callable(
+                isolated_function = cls._isolate_constant_recursive(
                     value.func,
                     variable_name=variable_name,
                     memo=memo,

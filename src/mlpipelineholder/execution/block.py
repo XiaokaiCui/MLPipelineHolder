@@ -2213,6 +2213,7 @@ class ExecutionBlock:
         visible_outputs: dict[str, Any],
         overrides: dict[str, Any] | None = None,
         parent_config: dict[str, Any] | None = None,
+        visible_value_origins: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not self.functions:
             return {}
@@ -2249,6 +2250,7 @@ class ExecutionBlock:
                     overrides or {},
                     parent_config or {},
                     True,
+                    visible_value_origins,
                 )
             )
         else:
@@ -2264,6 +2266,7 @@ class ExecutionBlock:
                             overrides or {},
                             parent_config or {},
                             False,
+                            visible_value_origins,
                         )
                     )
             for future in futures:
@@ -2303,6 +2306,7 @@ class ExecutionBlock:
         overrides: dict[str, Any],
         parent_config: dict[str, Any],
         capture_prints: bool,
+        visible_value_origins: dict[str, Any] | None = None,
     ) -> FunctionExecutionResult:
         match registration:
             case FunctionRegistration():
@@ -2312,6 +2316,7 @@ class ExecutionBlock:
                     overrides,
                     parent_config,
                     capture_prints,
+                    visible_value_origins=visible_value_origins,
                 )
             case ExpressionRegistration():
                 return self._execute_expression_registration(
@@ -2320,6 +2325,7 @@ class ExecutionBlock:
                     overrides,
                     parent_config,
                     capture_prints,
+                    visible_value_origins=visible_value_origins,
                 )
             case _:
                 del run_id
@@ -2334,6 +2340,8 @@ class ExecutionBlock:
         overrides: dict[str, Any],
         parent_config: dict[str, Any],
         capture_prints: bool,
+        *,
+        visible_value_origins: dict[str, Any] | None = None,
     ) -> FunctionExecutionResult:
         constant_context = ConstantInvocationContext()
         positional_args, keyword_args, loaded_artifacts = self.parent._prepare_call_arguments(
@@ -2342,6 +2350,7 @@ class ExecutionBlock:
             visible_outputs,
             parent_config,
             block=self,
+            visible_value_origins=visible_value_origins,
             constant_context=constant_context,
         )
         constant_context.mark_exposed()
@@ -2377,6 +2386,8 @@ class ExecutionBlock:
         overrides: dict[str, Any],
         parent_config: dict[str, Any],
         capture_prints: bool,
+        *,
+        visible_value_origins: dict[str, Any] | None = None,
     ) -> FunctionExecutionResult:
         loaded_artifacts: list[str] = []
         declared_output_names = set(visible_outputs).union(self.parent.list_declared_outputs())
@@ -2389,11 +2400,12 @@ class ExecutionBlock:
                 self.execution_priority
             )
         )
-        visible_value_origins = (
-            self.parent._visible_value_origins_before_priority(
-                self.execution_priority
+        if visible_value_origins is None:
+            visible_value_origins = (
+                self.parent._visible_value_origins_before_priority(
+                    self.execution_priority
+                )
             )
-        )
         expression_outputs = visible_outputs
         constant_context = ConstantInvocationContext()
         namespace = self.parent._build_expression_runtime_namespace()

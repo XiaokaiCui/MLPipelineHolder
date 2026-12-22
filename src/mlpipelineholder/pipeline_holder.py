@@ -701,13 +701,14 @@ class PipelineHolder(
         pipeline: "PipelineHolder",
         gate: GateBlock,
     ) -> tuple[str, str | None]:
+        gate_origins = pipeline._incoming_parent_value_origins()
         if gate.config_field_name is not None:
             try:
                 visible_constants = pipeline._visible_manual_values_before_priority(None)
                 visible_constant_owners = (
                     pipeline._visible_constant_owners_before_priority(None)
                 )
-                visible_value_origins = pipeline._incoming_parent_value_origins()
+                visible_value_origins = gate_origins
                 constant_context = ConstantInvocationContext()
                 value = pipeline._resolve_named_input(
                     gate.config_field_name,
@@ -739,6 +740,7 @@ class PipelineHolder(
                 {},
                 pipeline._incoming_parent_outputs(),
                 pipeline._ancestor_config_values(),
+                visible_value_origins=gate_origins,
             )
         except Exception as exc:
             return "error", f"{type(exc).__name__}: {exc}"
@@ -857,6 +859,7 @@ class PipelineHolder(
         overrides: dict[str, Any] | None,
         base_visible: dict[str, Any],
         parent_config: Any | None,
+        base_origins: dict[str, Any] | None = None,
     ) -> bool:
         """Return True when the gate fails and cleanup was declined.
 
@@ -869,7 +872,12 @@ class PipelineHolder(
             return False
         if not (self.producer_outputs or self.artifact_registry):
             return False
-        if self.gate_block.evaluate(overrides or {}, base_visible, parent_config):
+        if self.gate_block.evaluate(
+            overrides or {},
+            base_visible,
+            parent_config,
+            visible_value_origins=base_origins,
+        ):
             return False
         self._gate_cleanup_predecided = self._confirm_gate_cleanup(mode)
         return not self._gate_cleanup_predecided
@@ -1237,6 +1245,9 @@ class PipelineHolder(
                         {},
                         self._visible_outputs_before_priority(node.execution_priority),
                         self.config_as_dict(),
+                        visible_value_origins=self._visible_value_origins_before_priority(
+                            node.execution_priority
+                        ),
                     )
                 except Exception:
                     return node
@@ -1374,6 +1385,7 @@ class PipelineHolder(
                 mode=f"run_until_parent:{child_name}",
                 overrides=overrides,
                 upstream_outputs=self._incoming_parent_outputs(),
+                upstream_origins=self._incoming_parent_value_origins(),
                 parent_config=self._ancestor_config_values(),
                 sync_parent_on_completion=False,
             )
@@ -1411,6 +1423,9 @@ class PipelineHolder(
                 mode=f"run_from_parent_tail:{child_name}",
                 overrides=overrides,
                 upstream_outputs=self._visible_outputs_before_priority(downstream_nodes[0].execution_priority),
+                upstream_origins=self._visible_value_origins_before_priority(
+                    downstream_nodes[0].execution_priority
+                ),
                 parent_config=self._ancestor_config_values(),
             )
         return child_run
@@ -1449,6 +1464,7 @@ class PipelineHolder(
                 mode=f"run_until_parent:{child_pipeline.registration_name}",
                 overrides=overrides,
                 upstream_outputs=self._incoming_parent_outputs(),
+                upstream_origins=self._incoming_parent_value_origins(),
                 parent_config=self._ancestor_config_values(),
                 sync_parent_on_completion=False,
             )
