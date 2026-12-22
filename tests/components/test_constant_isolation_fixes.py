@@ -637,7 +637,19 @@ class ConstantIsolationFixTests(unittest.TestCase):
                 "numeric", pd.DataFrame({"value": [1, 2]}, index=numeric_index)
             )
             isolated_numeric = pipeline.get_constant_value("numeric")
-            self.assertIsNot(isolated_numeric.index.values, numeric_values)
+            self.assertFalse(
+                np.shares_memory(isolated_numeric.index.values, numeric_values)
+            )
+
+            range_index = pd.RangeIndex(3, name="range")
+            pipeline.set_constant_value(
+                "range_index", pd.DataFrame({"value": [1, 2, 3]}, index=range_index)
+            )
+            isolated_range = pipeline.get_constant_value("range_index")
+            self.assertFalse(
+                np.shares_memory(isolated_range.index.values, range_index.values)
+            )
+            self.assertEqual(isolated_range.index.name, "range")
 
             object_index = pd.Index(np.array(["a", "b"], dtype=object))
             object_values = object_index.values
@@ -645,7 +657,9 @@ class ConstantIsolationFixTests(unittest.TestCase):
                 "object_index", pd.DataFrame({"value": [1, 2]}, index=object_index)
             )
             isolated_object = pipeline.get_constant_value("object_index")
-            self.assertIsNot(isolated_object.index.values, object_values)
+            self.assertFalse(
+                np.shares_memory(isolated_object.index.values, object_values)
+            )
 
             multi = pd.MultiIndex(
                 levels=[pd.Index([1, 2]), pd.Index(["a", "b"])],
@@ -655,16 +669,24 @@ class ConstantIsolationFixTests(unittest.TestCase):
                 "multi", pd.DataFrame({"value": [1, 2]}, index=multi)
             )
             isolated_multi = pipeline.get_constant_value("multi")
-            self.assertIsNot(
-                getattr(isolated_multi.index.levels[0], "values"),
-                getattr(multi.levels[0], "values"),
+            self.assertFalse(
+                np.shares_memory(
+                    getattr(isolated_multi.index.levels[0], "values"),
+                    getattr(multi.levels[0], "values"),
+                )
             )
-            self.assertIsNot(
-                getattr(isolated_multi.index.levels[1], "values"),
-                getattr(multi.levels[1], "values"),
+            self.assertFalse(
+                np.shares_memory(
+                    getattr(isolated_multi.index.levels[1], "values"),
+                    getattr(multi.levels[1], "values"),
+                )
             )
-            self.assertIsNot(isolated_multi.index.codes[0], multi.codes[0])
-            self.assertIsNot(isolated_multi.index.codes[1], multi.codes[1])
+            self.assertFalse(
+                np.shares_memory(isolated_multi.index.codes[0], multi.codes[0])
+            )
+            self.assertFalse(
+                np.shares_memory(isolated_multi.index.codes[1], multi.codes[1])
+            )
 
     def test_nested_visibility_resolution_is_linear_depth(self) -> None:
         with TemporaryDirectory() as tmp:

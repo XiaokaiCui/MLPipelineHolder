@@ -919,15 +919,12 @@ class ValueAccessMixin:
                 active=active,
             )
             if type(index) is pd.RangeIndex:
-                if copied_name is index.name:
-                    result = index.copy(deep=False)
-                else:
-                    result = pd.RangeIndex(
-                        index.start,
-                        index.stop,
-                        index.step,
-                        name=copied_name,
-                    )
+                result = pd.RangeIndex(
+                    index.start,
+                    index.stop,
+                    index.step,
+                    name=copied_name,
+                )
                 memo[index_id] = result
                 return result
             if type(index) is pd.CategoricalIndex:
