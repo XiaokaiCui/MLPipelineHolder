@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from mlpipelineholder import PersistenceError, PipelineHolder, ResolutionError
+from mlpipelineholder.state.visibility import VisibilityMixin
 
 
 class MutableLabel:
@@ -599,6 +600,97 @@ class ConstantIsolationFixTests(unittest.TestCase):
             )
             self.assertEqual(values["value"], [9])
             self.assertIsNone(origins["value"])
+
+    def test_categorical_index_preserves_missing_unused_and_ordered_semantics(self) -> None:
+        try:
+            import pandas as pd
+        except ModuleNotFoundError:
+            self.skipTest("pandas is not installed")
+        with TemporaryDirectory() as tmp:
+            pipeline = PipelineHolder("root", {}, Path(tmp))
+            index = pd.CategoricalIndex(
+                [1, None, 1],
+                categories=[1, 2, 3],
+                ordered=True,
+                name="category",
+            )
+            frame = pd.DataFrame({"value": [10, 20, 30]}, index=index)
+            pipeline.set_constant_value("frame", frame)
+            isolated = pipeline.get_constant_value("frame")
+            self.assertIsInstance(isolated.index, pd.CategoricalIndex)
+            self.assertTrue(isolated.index.ordered)
+            self.assertEqual(list(isolated.index.categories), [1, 2, 3])
+            self.assertTrue(pd.isna(isolated.index[1]))
+            self.assertEqual(isolated.index.name, "category")
+
+    def test_numeric_object_and_multiindex_backing_storage_is_independent(self) -> None:
+        try:
+            import numpy as np
+            import pandas as pd
+        except ModuleNotFoundError:
+            self.skipTest("pandas and numpy are not installed")
+        with TemporaryDirectory() as tmp:
+            pipeline = PipelineHolder("root", {}, Path(tmp))
+            numeric_index = pd.Index(np.array([10, 20], dtype=np.int64))
+            numeric_values = numeric_index.values
+            pipeline.set_constant_value(
+                "numeric", pd.DataFrame({"value": [1, 2]}, index=numeric_index)
+            )
+            isolated_numeric = pipeline.get_constant_value("numeric")
+            self.assertIsNot(isolated_numeric.index.values, numeric_values)
+
+            object_index = pd.Index(np.array(["a", "b"], dtype=object))
+            object_values = object_index.values
+            pipeline.set_constant_value(
+                "object_index", pd.DataFrame({"value": [1, 2]}, index=object_index)
+            )
+            isolated_object = pipeline.get_constant_value("object_index")
+            self.assertIsNot(isolated_object.index.values, object_values)
+
+            multi = pd.MultiIndex(
+                levels=[pd.Index([1, 2]), pd.Index(["a", "b"])],
+                codes=[[0, 1], [1, 0]],
+            )
+            pipeline.set_constant_value(
+                "multi", pd.DataFrame({"value": [1, 2]}, index=multi)
+            )
+            isolated_multi = pipeline.get_constant_value("multi")
+            self.assertIsNot(
+                getattr(isolated_multi.index.levels[0], "values"),
+                getattr(multi.levels[0], "values"),
+            )
+            self.assertIsNot(
+                getattr(isolated_multi.index.levels[1], "values"),
+                getattr(multi.levels[1], "values"),
+            )
+            self.assertIsNot(isolated_multi.index.codes[0], multi.codes[0])
+            self.assertIsNot(isolated_multi.index.codes[1], multi.codes[1])
+
+    def test_nested_visibility_resolution_is_linear_depth(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            current = root
+            depth = 8
+            for index in range(depth):
+                child = PipelineHolder(f"child_{index}", {}, Path(tmp) / f"child_{index}")
+                current.add_child_pipeline(child, 1)
+                current = child
+            original = VisibilityMixin._visible_values_and_origins_before_priority
+            calls = 0
+
+            def counted(self, *args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return original(self, *args, **kwargs)
+
+            with patch.object(
+                VisibilityMixin,
+                "_visible_values_and_origins_before_priority",
+                counted,
+            ):
+                current._visible_values_and_origins_before_priority(None)
+            self.assertLessEqual(calls, depth + 2)
+            self.assertGreaterEqual(calls, depth)
 
 
 if __name__ == "__main__":

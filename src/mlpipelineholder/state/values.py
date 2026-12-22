@@ -903,19 +903,13 @@ class ValueAccessMixin:
                     )
                     for name in index.names
                 )
-                if all(
-                    copied is original
-                    for copied, original in zip(levels, index.levels)
-                ) and all(copied is original for copied, original in zip(names, index.names)):
-                    result = index.copy(deep=False)
-                else:
-                    result = pd.MultiIndex(
-                        levels=levels,
-                        codes=[code.copy() for code in index.codes],
-                        names=list(names),
-                        sortorder=index.sortorder,
-                        verify_integrity=False,
-                    )
+                result = pd.MultiIndex(
+                    levels=levels,
+                    codes=[code.copy() for code in index.codes],
+                    names=list(names),
+                    sortorder=index.sortorder,
+                    verify_integrity=False,
+                )
                 memo[index_id] = result
                 return result
             copied_name = cls._isolate_constant_recursive(
@@ -945,10 +939,13 @@ class ValueAccessMixin:
                     active=active,
                 )
                 copied_codes = index.codes.copy()
-                result = pd.CategoricalIndex.from_codes(
+                categorical = pd.Categorical.from_codes(
                     copied_codes,
                     categories=categories,
                     ordered=index.ordered,
+                )
+                result = pd.CategoricalIndex(
+                    categorical,
                     name=copied_name,
                 )
                 memo[index_id] = result
@@ -968,24 +965,18 @@ class ValueAccessMixin:
                     )
                     for label in index.tolist()
                 ]
-                if all(
-                    copied is original
-                    for copied, original in zip(labels, index.tolist())
-                ) and copied_name is index.name:
-                    result = index.copy(deep=False)
-                else:
-                    result = pd.Index(
-                        labels,
-                        name=copied_name,
-                        dtype=index.dtype,
-                        tupleize_cols=False,
-                    )
+                result = pd.Index(
+                    labels,
+                    name=copied_name,
+                    dtype=index.dtype,
+                    tupleize_cols=False,
+                )
                 memo[index_id] = result
                 return result
             if copied_name is index.name:
-                result = index.copy(deep=False)
+                result = index.copy(deep=True)
             else:
-                result = index.rename(copied_name)
+                result = index.copy(deep=True).rename(copied_name)
             memo[index_id] = result
             return result
         finally:

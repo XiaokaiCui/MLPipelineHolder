@@ -78,19 +78,28 @@ class VisibilityMixin:
             if isinstance(value, ArtifactRecord)
         }
 
+    def _incoming_parent_values_and_origins(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if self.parent_pipeline is None or self.execution_priority is None:
+            return {}, {}
+        return self.parent_pipeline._visible_values_and_origins_before_priority(
+            self.execution_priority
+        )
+
     def _visible_values_and_origins_before_priority(
         self,
         priority: float | None,
         upstream_outputs: dict[str, Any] | None = None,
         upstream_origins: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        if upstream_outputs is None:
+        if upstream_outputs is None and upstream_origins is None:
+            parent_values, parent_origins = self._incoming_parent_values_and_origins()
+            values = dict(parent_values)
+            origins: dict[str, Any] = dict(parent_origins)
+        elif upstream_outputs is None:
             values = dict(self._incoming_parent_outputs())
-            origins: dict[str, Any] = (
-                dict(self._incoming_parent_value_origins())
-                if upstream_origins is None
-                else dict(upstream_origins)
-            )
+            origins = dict(upstream_origins or {})
         else:
             values = dict(upstream_outputs)
             origins = (
