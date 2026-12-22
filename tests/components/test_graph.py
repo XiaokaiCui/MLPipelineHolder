@@ -62,6 +62,14 @@ def gate_callable() -> bool:
     raise AssertionError("Graph building must not execute a gate")
 
 
+class CountingCopyConstant:
+    copies = 0
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "CountingCopyConstant":
+        type(self).copies += 1
+        return CountingCopyConstant()
+
+
 class GraphModelTests(unittest.TestCase):
     @staticmethod
     def _registration(model: dict[str, Any], name: str, index: int = 0) -> dict[str, Any]:
@@ -93,6 +101,23 @@ class GraphModelTests(unittest.TestCase):
             self.assertIsNone(model["metadata"])
             self.assertTrue(all(item["metadata"] is None for item in inputs))
             json.dumps(model)
+
+    def test_graph_preview_does_not_copy_constants_or_expose_values(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHolder("root", {}, Path(temp_dir))
+            CountingCopyConstant.copies = 0
+            pipeline.set_constant_value("constant_value", CountingCopyConstant())
+            self.assertEqual(CountingCopyConstant.copies, 1)
+            CountingCopyConstant.copies = 0
+            pipeline.add_block("consumer", 1).register_function(
+                consume_value, ["result"], param_mapping={"value": "constant_value"}
+            )
+            model = pipeline.graph_model("consumer")
+            input_item = self._registration(model, "consumer")["inputs"][0]
+            self.assertEqual(input_item["actual"]["status"], "available")
+            self.assertEqual(CountingCopyConstant.copies, 0)
+            json.dumps(model)
+            self.assertNotIn("CountingCopyConstant", json.dumps(model))
 
     def test_expression_first_read_order_and_valid_display_labels(self) -> None:
         with TemporaryDirectory() as temp_dir:

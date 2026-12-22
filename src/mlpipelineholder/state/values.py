@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import copy
+import functools
+import types
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, overload
+from weakref import WeakKeyDictionary
 
 from ..core.constants import _IMMUTABLE_TYPES, _MISSING
 from ..core.models import (
@@ -14,8 +18,14 @@ from ..core.models import (
     RuntimeValueReference,
     TorchStateArtifactRecord,
 )
-from ..exceptions import ResolutionError
-from ..integrations.optuna.support import is_optuna_sampler, is_optuna_study
+from ..exceptions import PersistenceError, ResolutionError
+from ..execution.context import in_execution_code
+from ..integrations.optuna.support import (
+    OPTUNA_STUDY_SERIALIZER,
+    is_optuna_sampler,
+    is_optuna_study,
+    isolate_study,
+)
 from ..state.output_pointers import (
     OutputPointer,
     PointerResolutionError,
@@ -35,8 +45,14 @@ class ValueAccessMixin:
     if TYPE_CHECKING:
         para_value_dict: dict[str, Any] = {}
         manual_values: dict[str, Any] = {}
+        _constant_copy_policies: dict[str, bool] = {}
+        _pending_shared_constant_accesses: set[str] = set()
+        _clean_constant_baseline: dict[str, dict[str, Any]] | None = None
         producer_outputs: dict[str, dict[str, Any]] = {}
         artifact_registry: dict[str, Any] = {}
+        _optuna_study_provenance: WeakKeyDictionary[Any, tuple[str, str]] = (
+            WeakKeyDictionary()
+        )
         nodes_by_name: dict[str, Any] = {}
         registration_name: str = ""
         artifact_store: Any = None
@@ -48,6 +64,12 @@ class ValueAccessMixin:
         def _visible_output_names(self) -> set[str]: ...
         def _visible_constant_names(self) -> set[str]: ...
         def _incoming_parent_manual_values(self) -> dict[str, Any]: ...
+        def _visible_constant_owners_before_priority(
+            self, priority: float | None
+        ) -> dict[str, Any]: ...
+        def _record_shared_constant_access(self, variable_name: str) -> None: ...
+        def _preserve_managed_study_provenance(self, source: Any, target: Any) -> None: ...
+        def _root_pipeline(self) -> Any: ...
         def _select_node_at_or_below_priority(self, priority: int) -> Any: ...
         def _log_selected_node(
             self,
@@ -382,14 +404,270 @@ class ValueAccessMixin:
         visible.update(self.manual_values)
         if variable_name not in visible:
             raise ResolutionError(f"Unknown pipeline constant: {variable_name}")
-        value = visible[variable_name]
-        return self._materialize_stored_value(
-            value,
+        owner = self._visible_constant_owners_before_priority(None).get(variable_name)
+        if owner is None:
+            owner = self
+        raw_value = visible[variable_name]
+        copy_policy = bool(owner._constant_copy_policies.get(variable_name, False))
+        value = self._materialize_stored_value(
+            raw_value,
             f"Cannot get constant '{variable_name}': it was saved as a placeholder "
-            f"({value.reason}) and cannot be restored; reset it with set_constant_value"
-            if isinstance(value, (RuntimeValueReference, DataclassValueReference))
+            f"({raw_value.reason}) and cannot be restored; reset it with set_constant_value"
+            if isinstance(raw_value, (RuntimeValueReference, DataclassValueReference))
             else "",
         )
+        if copy_policy:
+            if not (
+                isinstance(raw_value, ArtifactRecord)
+                and raw_value.serializer != OPTUNA_STUDY_SERIALIZER
+            ):
+                original_value = value
+                value = owner._isolate_constant_value(
+                    value, variable_name=variable_name
+                )
+                owner._preserve_managed_study_provenance(original_value, value)
+        elif in_execution_code():
+            owner._record_shared_constant_access(variable_name)
+        return value
+
+    def _preserve_managed_study_provenance(self, source: Any, target: Any) -> None:
+        if source is target or not (
+            is_optuna_study(source) and is_optuna_study(target)
+        ):
+            return
+        root = self._root_pipeline()
+        provenance = root._optuna_study_provenance.get(source)
+        if provenance is not None:
+            root._optuna_study_provenance[target] = provenance
+
+    def _record_shared_constant_access(self, variable_name: str) -> None:
+        if variable_name not in self.manual_values:
+            return
+        if self._constant_copy_policies.get(variable_name, False):
+            return
+        if self._clean_constant_baseline is not None:
+            return
+        self._pending_shared_constant_accesses.add(variable_name)
+
+    @classmethod
+    def _is_immutable_value(cls, value: Any) -> bool:
+        if isinstance(value, _IMMUTABLE_TYPES):
+            return True
+        if isinstance(value, (tuple, frozenset)):
+            return all(cls._is_immutable_value(item) for item in value)
+        return False
+
+    @classmethod
+    def _is_mutable_value(cls, value: Any) -> bool:
+        return not cls._is_immutable_value(value)
+
+    @classmethod
+    def _callable_is_safely_reusable(cls, value: Any) -> bool:
+        if isinstance(value, (types.BuiltinFunctionType, types.BuiltinMethodType)):
+            return True
+        if not isinstance(value, types.FunctionType):
+            return False
+        if getattr(value, "__dict__", None):
+            return False
+        for cell in value.__closure__ or ():
+            try:
+                cell_value = cell.cell_contents
+            except ValueError:
+                return False
+            if not cls._is_immutable_value(cell_value):
+                return False
+        defaults = value.__defaults__ or ()
+        if any(not cls._is_immutable_value(item) for item in defaults):
+            return False
+        kwdefaults = value.__kwdefaults__ or {}
+        if any(not cls._is_immutable_value(item) for item in kwdefaults.values()):
+            return False
+        return True
+
+    @classmethod
+    def _isolate_callable(cls, value: Any, *, variable_name: str | None) -> Any:
+        if cls._callable_is_safely_reusable(value):
+            return value
+        if isinstance(value, types.MethodType):
+            function = value.__func__
+            if not cls._callable_is_safely_reusable(function):
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"callable method '{function.__qualname__}' has mutable state",
+                )
+            owner_object = value.__self__
+            if isinstance(owner_object, type):
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"callable method '{function.__qualname__}' is bound to a mutable class",
+                )
+            isolated_owner = cls._isolate_constant_value(
+                owner_object, variable_name=variable_name
+            )
+            if isolated_owner is owner_object:
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"callable method '{function.__qualname__}' could not isolate its bound instance",
+                )
+            return types.MethodType(function, isolated_owner)
+        if isinstance(value, functools.partial):
+            isolated_function = cls._isolate_callable(
+                value.func, variable_name=variable_name
+            )
+            isolated_args = tuple(
+                cls._isolate_constant_value(item, variable_name=variable_name)
+                for item in value.args
+            )
+            isolated_keywords = {
+                key: cls._isolate_constant_value(item, variable_name=variable_name)
+                for key, item in (value.keywords or {}).items()
+            }
+            return functools.partial(
+                isolated_function, *isolated_args, **isolated_keywords
+            )
+        try:
+            isolated = copy.deepcopy(value)
+        except MemoryError:
+            raise
+        except Exception as exc:
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"callable could not be copied: {type(exc).__name__}: {exc}",
+            ) from exc
+        if isolated is value:
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"callable {type(value).__name__} has mutable state that cannot be isolated",
+            )
+        return isolated
+
+    @staticmethod
+    def _constant_isolation_error(
+        variable_name: str | None, detail: str
+    ) -> PersistenceError:
+        label = (
+            f"constant '{variable_name}'"
+            if variable_name is not None
+            else "constant value"
+        )
+        return PersistenceError(
+            f"Cannot create an isolated copy of {label}: {detail}. "
+            "Register it with copy=False if shared mutable state is intentional, "
+            "or provide a supported copyable object."
+        )
+
+    @classmethod
+    def _copy_pandas_isolated(cls, value: Any, pd: Any) -> Any:
+        memo: dict[int, Any] = {}
+        if isinstance(value, pd.Series):
+            if value.dtype == object:
+                values = [copy.deepcopy(item, memo) for item in value.tolist()]
+                index = copy.deepcopy(value.index, memo)
+                return pd.Series(values, index=index, name=value.name, dtype=object)
+            return value.copy(deep=True)
+        if isinstance(value, pd.DataFrame):
+            result = value.copy(deep=True)
+            for column_index in range(result.shape[1]):
+                column = result.iloc[:, column_index]
+                if column.dtype == object:
+                    values = [copy.deepcopy(item, memo) for item in column.tolist()]
+                    result.isetitem(
+                        column_index,
+                        pd.Series(values, index=result.index, dtype=object),
+                    )
+            if getattr(result.index, "dtype", None) == object:
+                result.index = copy.deepcopy(result.index, memo)
+            return result
+        return copy.deepcopy(value, memo)
+
+    @classmethod
+    def _isolate_constant_value(
+        cls, value: Any, *, variable_name: str | None = None
+    ) -> Any:
+        if cls._is_immutable_value(value):
+            return value
+        if isinstance(value, ArtifactRecord):
+            return replace(value, metadata=copy.deepcopy(value.metadata))
+        if isinstance(value, TorchStateArtifactRecord):
+            return replace(value, metadata=copy.deepcopy(value.metadata))
+        if isinstance(
+            value,
+            (
+                CallableValueReference,
+                RuntimeValueReference,
+                DataclassValueReference,
+                RuntimeCallableReference,
+            ),
+        ):
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"value of type {type(value).__name__} is an internal reference and cannot be isolated",
+            )
+        if is_optuna_study(value):
+            try:
+                return isolate_study(value)
+            except MemoryError:
+                raise
+            except Exception as exc:
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"Optuna Study could not be isolated: {type(exc).__name__}: {exc}",
+                ) from exc
+        if is_optuna_sampler(value):
+            raise cls._constant_isolation_error(
+                variable_name,
+                "Optuna sampler state cannot be independently isolated",
+            )
+        try:
+            import pandas as pd  # type: ignore
+
+            if isinstance(value, (pd.DataFrame, pd.Series)):
+                return cls._copy_pandas_isolated(value, pd)
+        except ModuleNotFoundError:
+            pass
+        try:
+            import numpy as np  # type: ignore
+
+            if isinstance(value, np.ndarray):
+                if value.dtype.hasobject:
+                    return copy.deepcopy(value)
+                return value.copy()
+        except ModuleNotFoundError:
+            pass
+        try:
+            import dask.dataframe as dd  # type: ignore
+
+            if isinstance(value, (dd.DataFrame, dd.Series)):
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    "Dask collections cannot be independently isolated",
+                )
+        except ModuleNotFoundError:
+            pass
+        try:
+            import torch  # type: ignore
+
+            if isinstance(value, torch.Tensor):
+                return value.detach().clone()
+        except ModuleNotFoundError:
+            pass
+        if callable(value):
+            return cls._isolate_callable(value, variable_name=variable_name)
+        try:
+            isolated = copy.deepcopy(value)
+        except MemoryError:
+            raise
+        except Exception as exc:
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"{type(value).__name__} could not be copied: {type(exc).__name__}: {exc}",
+            ) from exc
+        if isolated is value:
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"{type(value).__name__} returned the original object while copying",
+            )
+        return isolated
 
     def list_visible_constant(self) -> set[str]:
         """Return a detached set of constant names visible without side effects.
@@ -406,14 +684,6 @@ class ValueAccessMixin:
     ) -> bool:
         """Report key-based constant visibility without materialization or side effects."""
         return variable_name in self._visible_constant_names()
-
-    @classmethod
-    def _is_mutable_value(cls, value: Any) -> bool:
-        if isinstance(value, _IMMUTABLE_TYPES):
-            return False
-        if isinstance(value, (tuple, frozenset)):
-            return any(cls._is_mutable_value(item) for item in value)
-        return True
 
     @staticmethod
     def _copy_value(value: Any) -> Any:
@@ -481,20 +751,45 @@ class ValueAccessMixin:
 
     def _snapshot_runtime_state(
         self,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, ArtifactRecord], dict[str, Any]]:
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        dict[str, Any],
+        dict[str, ArtifactRecord],
+        dict[str, Any],
+        dict[str, bool],
+        set[str],
+    ]:
         return (
             {name: dict(outputs) for name, outputs in self.producer_outputs.items()},
             dict(self.para_value_dict),
             dict(self.artifact_registry),
             dict(self.manual_values),
+            dict(self._constant_copy_policies),
+            set(self._pending_shared_constant_accesses),
         )
 
     def _restore_runtime_state(
         self,
-        snapshot: tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, ArtifactRecord], dict[str, Any]],
+        snapshot: tuple[
+            dict[str, dict[str, Any]],
+            dict[str, Any],
+            dict[str, ArtifactRecord],
+            dict[str, Any],
+            dict[str, bool],
+            set[str],
+        ],
     ) -> None:
-        producer_outputs, para_values, artifacts, manual_values = snapshot
+        (
+            producer_outputs,
+            para_values,
+            artifacts,
+            manual_values,
+            copy_policies,
+            pending_accesses,
+        ) = snapshot
         self.producer_outputs = {name: dict(outputs) for name, outputs in producer_outputs.items()}
         self.para_value_dict = dict(para_values)
         self.artifact_registry = dict(artifacts)
         self.manual_values = dict(manual_values)
+        self._constant_copy_policies = dict(copy_policies)
+        self._pending_shared_constant_accesses = set(pending_accesses)

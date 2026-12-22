@@ -106,13 +106,13 @@ def validate_loaded_payload_structure(cls: Any, payload: Any) -> None:
     if not isinstance(payload.get("deterministic_torch", False), bool):
         raise PersistenceError("Saved pipeline has an invalid deterministic_torch flag")
     baseline_error = payload.get("clean_baseline_error")
-    if baseline_error is not None and not isinstance(baseline_error, str):
-        raise PersistenceError("Saved pipeline has an invalid clean baseline error")
-    if not isinstance(payload.get("clean_baseline_retryable", False), bool):
-        raise PersistenceError("Saved pipeline has an invalid clean baseline retryable flag")
+    retryable = payload.get("clean_baseline_retryable", False)
     attempts = payload.get("clean_baseline_attempts", 0)
-    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
-        raise PersistenceError("Saved pipeline has an invalid clean baseline attempt count")
+    from ..core.reproducibility import _validate_clean_baseline_state
+
+    issue = _validate_clean_baseline_state(baseline_error, retryable, attempts)
+    if issue is not None:
+        raise PersistenceError(f"Saved pipeline has an invalid {issue}")
     baseline = payload.get("clean_constant_baseline")
     if baseline is not None:
         if not isinstance(baseline, dict):
@@ -137,6 +137,10 @@ def validate_loaded_payload_structure(cls: Any, payload: Any) -> None:
             }:
                 raise PersistenceError(
                     "Saved pipeline has an unknown constant baseline kind"
+                )
+            if "copy" in entry and not isinstance(entry["copy"], bool):
+                raise PersistenceError(
+                    "Saved pipeline has an invalid constant baseline copy flag"
                 )
             if not isinstance(entry.get("file"), str) or not entry["file"]:
                 raise PersistenceError(
@@ -187,6 +191,49 @@ def validate_loaded_payload_structure(cls: Any, payload: Any) -> None:
             raise PersistenceError(
                 f"Saved pipeline payload has a non-mapping '{mapping_key}' entry"
             )
+    manual_values = payload.get("manual_values", {})
+    policies = payload.get("constant_copy_policies")
+    if policies is not None:
+        if not isinstance(policies, dict):
+            raise PersistenceError(
+                "Saved pipeline payload has a non-mapping 'constant_copy_policies' entry"
+            )
+        for name, flag in policies.items():
+            if (
+                not isinstance(name, str)
+                or not name
+                or name not in manual_values
+            ):
+                raise PersistenceError(
+                    "Saved pipeline payload has an invalid constant copy policy name"
+                )
+            if not isinstance(flag, bool):
+                raise PersistenceError(
+                    "Saved pipeline payload has a non-boolean constant copy policy"
+                )
+    pending_accesses = payload.get("pending_shared_constant_accesses")
+    if pending_accesses is not None:
+        if not isinstance(pending_accesses, (list, tuple, set)):
+            raise PersistenceError(
+                "Saved pipeline payload has an invalid pending shared constant access list"
+            )
+        for name in pending_accesses:
+            if (
+                not isinstance(name, str)
+                or not name
+                or name not in manual_values
+            ):
+                raise PersistenceError(
+                    "Saved pipeline payload has an invalid pending shared constant access name"
+                )
+            if (
+                policies is None
+                or name not in policies
+                or policies[name] is not False
+            ):
+                raise PersistenceError(
+                    "Saved pipeline payload has a pending shared constant access for a non-shared constant"
+                )
     for hash_id, record_payload in payload.get("object_storage", {}).items():
         if not isinstance(hash_id, str):
             raise PersistenceError(

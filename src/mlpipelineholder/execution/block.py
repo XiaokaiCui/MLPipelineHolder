@@ -57,6 +57,7 @@ from ..state.output_pointers import (
     OutputPointer,
     resolve_pointer_chain,
 )
+from .context import ConstantInvocationContext, user_code_scope
 
 if TYPE_CHECKING:
     from ..pipeline_holder import PipelineHolder
@@ -1154,11 +1155,12 @@ class ExecutionBlock:
             if resolve_only:
                 return resolved
             try:
-                return self.parent._capture_prints(
-                    registration.callable_obj,
-                    *resolved.args,
-                    **resolved.kwargs,
-                )
+                with user_code_scope("inspection"):
+                    return self.parent._capture_prints(
+                        registration.callable_obj,
+                        *resolved.args,
+                        **resolved.kwargs,
+                    )
             except MemoryError as exc:
                 raise inspection_memory_failure(
                     node_name=node_name,
@@ -1193,11 +1195,12 @@ class ExecutionBlock:
         if resolve_only:
             return resolved
         try:
-            self.parent._capture_prints(
-                self._run_expression_code,
-                registration.code,
-                namespace,
-            )
+            with user_code_scope("inspection"):
+                self.parent._capture_prints(
+                    self._run_expression_code,
+                    registration.code,
+                    namespace,
+                )
         except MemoryError as exc:
             raise inspection_memory_failure(
                 node_name=node_name,
@@ -2050,6 +2053,7 @@ class ExecutionBlock:
                     allow_missing=allow_missing,
                     missing_value=missing_value,
                     visible_constants=visible_constants,
+                    protect_constants=False,
                     same_node_previous_outputs=previous_names,
                     materialize=False,
                 )
@@ -2088,6 +2092,7 @@ class ExecutionBlock:
                 allow_missing=allow_missing,
                 missing_value=missing_value,
                 visible_constants=visible_constants,
+                protect_constants=False,
                 same_node_previous_outputs=previous_names,
                 materialize=materialize,
             )
@@ -2330,22 +2335,26 @@ class ExecutionBlock:
         parent_config: dict[str, Any],
         capture_prints: bool,
     ) -> FunctionExecutionResult:
+        constant_context = ConstantInvocationContext()
         positional_args, keyword_args, loaded_artifacts = self.parent._prepare_call_arguments(
             registration,
             overrides,
             visible_outputs,
             parent_config,
             block=self,
+            constant_context=constant_context,
         )
+        constant_context.mark_exposed()
         try:
-            if capture_prints:
-                result = self.parent._capture_prints(
-                    registration.callable_obj,
-                    *positional_args,
-                    **keyword_args,
-                )
-            else:
-                result = registration.callable_obj(*positional_args, **keyword_args)
+            with user_code_scope("execution"):
+                if capture_prints:
+                    result = self.parent._capture_prints(
+                        registration.callable_obj,
+                        *positional_args,
+                        **keyword_args,
+                    )
+                else:
+                    result = registration.callable_obj(*positional_args, **keyword_args)
         except ResolutionError:
             raise
         except Exception as exc:
@@ -2372,6 +2381,20 @@ class ExecutionBlock:
         loaded_artifacts: list[str] = []
         declared_output_names = set(visible_outputs).union(self.parent.list_declared_outputs())
         declared_output_names.update(self.declared_outputs())
+        visible_constants = self.parent._visible_manual_values_before_priority(
+            self.execution_priority
+        )
+        visible_constant_owners = (
+            self.parent._visible_constant_owners_before_priority(
+                self.execution_priority
+            )
+        )
+        expression_outputs = {
+            name: value
+            for name, value in visible_outputs.items()
+            if name not in visible_constants
+        }
+        constant_context = ConstantInvocationContext()
         namespace = self.parent._build_expression_runtime_namespace()
         input_names = self._effective_expression_input_names(registration)
         namespace.update({
@@ -2379,20 +2402,25 @@ class ExecutionBlock:
                 input_name,
                 registration.function_name,
                 overrides,
-                visible_outputs,
+                expression_outputs,
                 parent_config,
                 {},
                 loaded_artifacts,
                 declared_output_names,
+                visible_constants=visible_constants,
+                visible_constant_owners=visible_constant_owners,
+                constant_context=constant_context,
             )
             for input_name in input_names
         })
+        constant_context.mark_exposed()
         namespace["logger"] = self.parent.logger
         try:
-            if capture_prints:
-                self.parent._capture_prints(self._run_expression_code, registration.code, namespace)
-            else:
-                self._run_expression_code(registration.code, namespace)
+            with user_code_scope("execution"):
+                if capture_prints:
+                    self.parent._capture_prints(self._run_expression_code, registration.code, namespace)
+                else:
+                    self._run_expression_code(registration.code, namespace)
         except ResolutionError:
             raise
         except Exception as exc:

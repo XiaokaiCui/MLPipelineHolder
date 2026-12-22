@@ -30,6 +30,8 @@ class ReconstructionMixin:
     if TYPE_CHECKING:
         logger: Any = None
         manual_values: dict[str, Any] = {}
+        _constant_copy_policies: dict[str, bool] = {}
+        _pending_shared_constant_accesses: set[str] = set()
         para_value_dict: dict[str, Any] = {}
         producer_outputs: dict[str, dict[str, Any]] = {}
 
@@ -265,6 +267,23 @@ class ReconstructionMixin:
             payload.get("manual_values", {}),
             owner_label="pipeline value",
         )
+        saved_policies = payload.get("constant_copy_policies", {})
+        if not isinstance(saved_policies, dict):
+            saved_policies = {}
+        pipeline._constant_copy_policies = {
+            constant_name: bool(saved_policies.get(constant_name, False))
+            for constant_name in pipeline.manual_values
+        }
+        saved_pending = payload.get("pending_shared_constant_accesses", [])
+        if not isinstance(saved_pending, (list, tuple, set)):
+            saved_pending = []
+        pipeline._pending_shared_constant_accesses = {
+            constant_name
+            for constant_name in saved_pending
+            if isinstance(constant_name, str)
+            and constant_name in pipeline.manual_values
+            and not pipeline._constant_copy_policies.get(constant_name, False)
+        }
         for constant_name, constant_value in pipeline.manual_values.items():
             if isinstance(constant_value, RuntimeValueReference) and verbose:
                 pipeline.logger.warning(

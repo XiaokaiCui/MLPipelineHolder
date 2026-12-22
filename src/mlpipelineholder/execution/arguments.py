@@ -16,6 +16,7 @@ from ..core.models import (
     RuntimeValueReference,
 )
 from ..exceptions import ResolutionError
+from ..integrations.optuna.support import OPTUNA_STUDY_SERIALIZER
 from .function_registry import callable_signature, default_map, effective_variadic_names
 
 
@@ -25,6 +26,7 @@ class ArgumentMixin:
     if TYPE_CHECKING:
         logger: Any = None
         manual_values: dict[str, Any] = {}
+        _constant_copy_policies: dict[str, bool] = {}
         config: Any = None
         artifact_store: Any = None
         strict_mode: bool = False
@@ -42,6 +44,12 @@ class ArgumentMixin:
         def _resolve_stored_terminal(self, value: Any) -> tuple[Any, Any]: ...
         def _select_node_at_or_below_priority(self, priority: int) -> Any: ...
         def _visible_outputs_before_priority(self, priority: float | None) -> dict[str, Any]: ...
+        def _visible_manual_values_before_priority(self, priority: float | None) -> dict[str, Any]: ...
+        def _visible_constant_owners_before_priority(
+            self, priority: float | None
+        ) -> dict[str, Any]: ...
+        def _ancestor_constant_owner(self, variable_name: str) -> Any | None: ...
+        def _preserve_managed_study_provenance(self, source: Any, target: Any) -> None: ...
         def _log_selected_node(
             self,
             node: Any,
@@ -90,6 +98,9 @@ class ArgumentMixin:
         visible_outputs: dict[str, Any],
         parent_config: dict[str, Any] | None = None,
         block: Any | None = None,
+        visible_constants: dict[str, Any] | None = None,
+        visible_constant_owners: dict[str, Any] | None = None,
+        constant_context: Any | None = None,
     ) -> tuple[list[Any], dict[str, Any], list[str]]:
         defaults = default_map(registration.callable_obj)
         signature = callable_signature(registration.callable_obj)
@@ -99,6 +110,19 @@ class ArgumentMixin:
         declared_output_names = set(visible_outputs).union(self.list_declared_outputs())
         if block is not None:
             declared_output_names.update(block.declared_outputs())
+        if block is not None and visible_constants is None:
+            visible_constants = self._visible_manual_values_before_priority(
+                block.execution_priority
+            )
+            visible_constant_owners = (
+                self._visible_constant_owners_before_priority(block.execution_priority)
+            )
+        if visible_constants is not None:
+            visible_outputs = {
+                name: value
+                for name, value in visible_outputs.items()
+                if name not in visible_constants
+            }
         var_pos_index = next(
             (
                 index
@@ -130,6 +154,9 @@ class ArgumentMixin:
                             resolver_defaults,
                             loaded_artifacts,
                             declared_output_names,
+                            visible_constants=visible_constants,
+                            visible_constant_owners=visible_constant_owners,
+                            constant_context=constant_context,
                         )
                         for item_name in block.registered_args[input_name].ordered_items
                     ]
@@ -145,6 +172,9 @@ class ArgumentMixin:
                         defaults,
                         loaded_artifacts,
                         declared_output_names,
+                        visible_constants=visible_constants,
+                        visible_constant_owners=visible_constant_owners,
+                        constant_context=constant_context,
                         allow_missing=True,
                         missing_value=[],
                     )
@@ -168,6 +198,9 @@ class ArgumentMixin:
                             resolver_defaults,
                             loaded_artifacts,
                             declared_output_names,
+                            visible_constants=visible_constants,
+                            visible_constant_owners=visible_constant_owners,
+                            constant_context=constant_context,
                         )
                         for key, item_name in block.registered_kwargs[input_name].mapping_dct.items()
                     }
@@ -183,6 +216,9 @@ class ArgumentMixin:
                         defaults,
                         loaded_artifacts,
                         declared_output_names,
+                        visible_constants=visible_constants,
+                        visible_constant_owners=visible_constant_owners,
+                        constant_context=constant_context,
                         allow_missing=True,
                         missing_value={},
                     )
@@ -212,6 +248,9 @@ class ArgumentMixin:
                         resolver_defaults,
                         loaded_artifacts,
                         declared_output_names,
+                        visible_constants=visible_constants,
+                        visible_constant_owners=visible_constant_owners,
+                        constant_context=constant_context,
                     )
             elif strict_function_resolution:
                 if parameter.name == "logger":
@@ -235,6 +274,9 @@ class ArgumentMixin:
                     resolver_defaults,
                     loaded_artifacts,
                     declared_output_names,
+                    visible_constants=visible_constants,
+                    visible_constant_owners=visible_constant_owners,
+                    constant_context=constant_context,
                 )
 
             if parameter.kind == inspect.Parameter.POSITIONAL_ONLY or (
@@ -262,6 +304,10 @@ class ArgumentMixin:
         missing_value: Any = None,
         include_root_storage: bool = False,
         cache_root_storage: bool = True,
+        visible_constants: dict[str, Any] | None = None,
+        visible_constant_owners: dict[str, Any] | None = None,
+        constant_context: Any | None = None,
+        protect_constants: bool = True,
         materialize: bool = True,
     ) -> Any:
         value, _ = self._resolve_named_input_with_source(
@@ -277,6 +323,10 @@ class ArgumentMixin:
             missing_value=missing_value,
             include_root_storage=include_root_storage,
             cache_root_storage=cache_root_storage,
+            visible_constants=visible_constants,
+            visible_constant_owners=visible_constant_owners,
+            constant_context=constant_context,
+            protect_constants=protect_constants,
             materialize=materialize,
         )
         return value
@@ -297,10 +347,14 @@ class ArgumentMixin:
         include_root_storage: bool = False,
         cache_root_storage: bool = True,
         visible_constants: dict[str, Any] | None = None,
+        visible_constant_owners: dict[str, Any] | None = None,
+        constant_context: Any | None = None,
+        protect_constants: bool = True,
         same_node_previous_outputs: set[str] | None = None,
         materialize: bool = True,
     ) -> tuple[Any, ResolutionSource]:
         del declared_output_names
+        constant_owner: Any | None = None
         if input_name == "logger":
             value = self.logger
             source = ResolutionSource(kind="logger", name="logger")
@@ -317,12 +371,23 @@ class ArgumentMixin:
             )
         elif visible_constants is not None and input_name in visible_constants:
             value = visible_constants[input_name]
+            constant_owner = (
+                visible_constant_owners.get(input_name)
+                if visible_constant_owners is not None
+                else None
+            )
+            if constant_owner is None:
+                constant_owner = self._visible_constant_owners_before_priority(None).get(
+                    input_name
+                )
             source = ResolutionSource(kind="constant", name=input_name)
         elif input_name in self.manual_values:
             value = self.manual_values[input_name]
+            constant_owner = self
             source = ResolutionSource(kind="constant", name=input_name)
         elif input_name in self._ancestor_manual_values():
             value = self._ancestor_manual_values()[input_name]
+            constant_owner = self._ancestor_constant_owner(input_name)
             source = ResolutionSource(kind="constant", name=input_name)
         elif self._config_has_field(self.config, input_name):
             value = self._config_value(self.config, input_name)
@@ -348,6 +413,24 @@ class ArgumentMixin:
                 f"Cannot resolve argument '{input_name}' for function '{function_name}'"
             )
 
+        constant_policy = False
+        if constant_owner is not None:
+            constant_policy = bool(
+                constant_owner._constant_copy_policies.get(input_name, False)
+            )
+            if (
+                constant_policy
+                and protect_constants
+                and materialize
+                and constant_context is not None
+            ):
+                cached_constant = constant_context.get_cached(
+                    constant_owner, input_name
+                )
+                if cached_constant is not _MISSING:
+                    return cached_constant, source
+
+        raw_value = value
         if isinstance(value, ArtifactRecord):
             if materialize:
                 value = self.artifact_store.load(value)
@@ -363,6 +446,30 @@ class ArgumentMixin:
                 f"the value was saved as a placeholder ({value.reason}) and cannot be restored; "
                 "recreate or reset the value before running"
             )
+        if constant_owner is not None and protect_constants and materialize:
+            if not constant_policy:
+                if constant_context is not None:
+                    constant_context.record_shared(constant_owner, input_name)
+            else:
+                already_isolated = (
+                    isinstance(raw_value, ArtifactRecord)
+                    and raw_value.serializer != OPTUNA_STUDY_SERIALIZER
+                )
+                original_value = value
+                if constant_context is not None:
+                    value = constant_context.isolate(
+                        constant_owner,
+                        input_name,
+                        value,
+                        already_isolated=already_isolated,
+                    )
+                elif not already_isolated:
+                    value = constant_owner._isolate_constant_value(
+                        value, variable_name=input_name
+                    )
+                constant_owner._preserve_managed_study_provenance(
+                    original_value, value
+                )
         return value, source
 
     def _resolve_investigation_input(

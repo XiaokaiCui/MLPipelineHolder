@@ -316,6 +316,8 @@ class PipelineHolder(
             self._overridden_outputs: dict[str, OutputAddress] = {}
 
             self.manual_values: dict[str, Any] = {}
+            self._constant_copy_policies: dict[str, bool] = {}
+            self._pending_shared_constant_accesses: set[str] = set()
             self.para_value_dict: dict[str, Any] = {}
             self.artifact_registry: dict[str, ArtifactRecord] = {}
             self.producer_outputs: dict[str, dict[str, Any]] = {}
@@ -1000,6 +1002,174 @@ class PipelineHolder(
             allow_mutable_objects=allow_mutable_objects,
             memory_safety_margin=memory_safety_margin,
         )
+
+    def _select_node_registrations(
+        self,
+        path_parts: tuple[str, ...],
+        function_name: str | None,
+    ) -> tuple[
+        "PipelineHolder",
+        Any,
+        Any,
+        list[FunctionRegistration | ExpressionRegistration],
+    ]:
+        if not path_parts:
+            raise ValueError("At least one node path component must be provided")
+        if any(not isinstance(part, str) or not part.strip() for part in path_parts):
+            raise ValueError("Node path components must be non-empty strings")
+        if function_name is not None and (
+            not isinstance(function_name, str) or not function_name.strip()
+        ):
+            raise ValueError("function_name must be a non-empty string or None")
+
+        owner, node = self._resolve_target_path(path_parts)
+        path_label = owner.qualified_node_name(node.registration_name)
+        if isinstance(node, PipelineHolder):
+            if not node._is_atom:
+                raise ResolutionError(
+                    f"Node '{path_label}' is an ordinary child pipeline; "
+                    "select a block or atom within it"
+                )
+            if len(node.nodes) != 1 or isinstance(node.nodes[0], PipelineBase):
+                raise ResolutionError(
+                    f"Atom '{path_label}' does not have one internal block with "
+                    "unambiguous function output ownership"
+                )
+            block = node.nodes[0]
+        else:
+            block = node
+
+        registrations: list[FunctionRegistration | ExpressionRegistration] = [
+            registration
+            for registration in block.functions
+            if function_name is None or registration.function_name == function_name
+        ]
+        if function_name is not None and not registrations:
+            raise ResolutionError(
+                f"Node '{path_label}' has no function named '{function_name}'"
+            )
+        names: set[str] = set()
+        for registration in registrations:
+            if registration.function_name in names:
+                raise ResolutionError(
+                    f"Node '{path_label}' has multiple registrations named "
+                    f"'{registration.function_name}'; function output/input grouping "
+                    "would be ambiguous"
+                )
+            names.add(registration.function_name)
+        return owner, node, block, registrations
+
+    def get_node_outputs(
+        self,
+        *path_parts: str,
+        function_name: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Group currently retained, materialized node outputs by function name."""
+        owner, node, block, registrations = self._select_node_registrations(
+            path_parts, function_name
+        )
+        if isinstance(node, PipelineHolder):
+            holder = node
+            outputs = node.producer_outputs.get(block.registration_name, {})
+        else:
+            holder = owner
+            outputs = owner.producer_outputs.get(node.registration_name, {})
+
+        declarations: dict[str, int] = {}
+        for registration in block.functions:
+            names = (
+                registration.output_names
+                if isinstance(registration, ExpressionRegistration)
+                else registration.produced_output_names
+            )
+            for name in names:
+                declarations[name] = declarations.get(name, 0) + 1
+        for registration in registrations:
+            names = (
+                registration.output_names
+                if isinstance(registration, ExpressionRegistration)
+                else registration.produced_output_names
+            )
+            for name in names:
+                if name in outputs and declarations[name] > 1:
+                    raise ResolutionError(
+                        f"Output '{name}' in node "
+                        f"'{owner.qualified_node_name(node.registration_name)}' "
+                        "is declared by multiple functions and its producer "
+                        "cannot be identified"
+                    )
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for registration in registrations:
+            values: dict[str, Any] = {}
+            names = (
+                registration.output_names
+                if isinstance(registration, ExpressionRegistration)
+                else registration.produced_output_names
+            )
+            for name in names:
+                if name not in outputs:
+                    continue
+                value = outputs[name]
+                values[name] = holder._materialize_stored_value(
+                    value,
+                    f"Cannot get node output '{node.registration_name}.{name}': "
+                    f"it was saved as a placeholder ({value.reason}) and cannot "
+                    "be restored"
+                    if isinstance(value, (RuntimeValueReference, DataclassValueReference))
+                    else "",
+                )
+            grouped[registration.function_name] = values
+        return grouped
+
+    def get_node_inputs(
+        self,
+        *path_parts: str,
+        function_name: str | None = None,
+        overrides: dict[str, Any] | None = None,
+        strict_mode: bool | None = None,
+        allow_mutable_objects: bool = True,
+        memory_safety_margin: float = DEFAULT_INSPECTION_MEMORY_SAFETY_MARGIN,
+    ) -> dict[str, dict[str, Any]]:
+        """Group currently resolved node arguments by original parameter name."""
+        owner, node, block, registrations = self._select_node_registrations(
+            path_parts, function_name
+        )
+        if overrides and len(registrations) > 1:
+            raise ResolutionError(
+                "Non-empty overrides for a multi-function node require function_name"
+            )
+        grouped: dict[str, dict[str, Any]] = {}
+        for registration in registrations:
+            try:
+                if isinstance(node, PipelineHolder):
+                    inspection_target: Any = node
+                    resolved = inspection_target.inspect(
+                        function_name=registration.function_name,
+                        overrides=overrides,
+                        strict_mode=strict_mode,
+                        resolve_only=True,
+                        allow_mutable_objects=allow_mutable_objects,
+                        memory_safety_margin=memory_safety_margin,
+                    )
+                else:
+                    resolved = block._inspect_registration(
+                        function_name=registration.function_name,
+                        overrides=overrides,
+                        strict_mode=strict_mode,
+                        resolve_only=True,
+                        allow_mutable_objects=allow_mutable_objects,
+                        memory_safety_margin=memory_safety_margin,
+                        node_name=node.registration_name,
+                    )
+            except ResolutionError as exc:
+                raise ResolutionError(
+                    f"Cannot resolve inputs for function "
+                    f"'{registration.function_name}' in node "
+                    f"'{owner.qualified_node_name(node.registration_name)}': {exc}"
+                ) from exc
+            grouped[registration.function_name] = resolved.arguments
+        return grouped
 
     @staticmethod
     def _validate_integer_priority(priority: Any) -> int:

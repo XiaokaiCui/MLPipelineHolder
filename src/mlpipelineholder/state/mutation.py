@@ -28,6 +28,8 @@ class MutationMixin:
 
     if TYPE_CHECKING:
         manual_values: dict[str, Any] = {}
+        _constant_copy_policies: dict[str, bool] = {}
+        _pending_shared_constant_accesses: set[str] = set()
         para_value_dict: dict[str, Any] = {}
         producer_outputs: dict[str, dict[str, Any]] = {}
         artifact_registry: dict[str, Any] = {}
@@ -53,6 +55,10 @@ class MutationMixin:
         def _optuna_study_value(self, value: Any) -> Any: ...
         def _managed_study_owner(self, value: Any) -> Any: ...
         def _optuna_studies_db_path_for_storage(self) -> Any: ...
+        @classmethod
+        def _isolate_constant_value(
+            cls, value: Any, *, variable_name: str | None = None
+        ) -> Any: ...
         def _snapshot_value(
             self, variable_name: str, value: Any, *, verbose: bool
         ) -> Any: ...
@@ -175,7 +181,11 @@ class MutationMixin:
             value,
             (ArtifactRecord, TorchStateArtifactRecord),
         ):
-            replacement = value
+            replacement = (
+                self._isolate_constant_value(value, variable_name=variable_name)
+                if copy
+                else value
+            )
         elif to_disk:
             replacement = self._save_value_to_disk(
                 variable_name,
@@ -184,15 +194,28 @@ class MutationMixin:
                 verbose=verbose,
             )
         elif copy:
-            replacement = self._snapshot_value(variable_name, value, verbose=verbose)
+            replacement = self._isolate_constant_value(
+                value, variable_name=variable_name
+            )
+            if verbose and replacement is not value:
+                self.logger.info(f"Value '{variable_name}' deeply copied")
         else:
             replacement = value
         self.manual_values[variable_name] = replacement
+        self._constant_copy_policies[variable_name] = bool(copy)
+        self._pending_shared_constant_accesses.discard(variable_name)
         self.para_value_dict[variable_name] = replacement
         if isinstance(replacement, ArtifactRecord):
             self.artifact_registry[variable_name] = replacement
         else:
             self.artifact_registry.pop(variable_name, None)
+        if not copy:
+            self.logger.warning(
+                f"Constant '{variable_name}' was registered with copy=False; the "
+                "object or its backing storage may be mutated during pipeline "
+                "execution, through external references, and through "
+                f"get_constant_value('{variable_name}')"
+            )
         if self.parent_pipeline is not None:
             self._sync_attached_outputs_to_parent()
         self._cleanup_replaced_artifact(previous_value)

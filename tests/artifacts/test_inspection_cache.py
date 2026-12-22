@@ -1277,7 +1277,7 @@ class InspectionCacheTests(unittest.TestCase):
             root = Path(tmp)
             pipeline = PipelineHandler("fallback", {}, root / "project")
             original = DeepcopyFailsButPicklable([1, 2])
-            pipeline.set_constant_value("payload", original)
+            pipeline.set_constant_value("payload", original, copy=False)
 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
@@ -1326,6 +1326,7 @@ class InspectionCacheTests(unittest.TestCase):
 
             binding_before = pipeline._inspection_cache_bindings["first"]
             pipeline.manual_values["first"] = UncopyableBothWays()
+            pipeline._constant_copy_policies["first"] = False
             pipeline.para_value_dict["first"] = pipeline.manual_values["first"]
             with self.assertRaisesRegex(InspectionCopyError, "Could not refresh"):
                 pipeline.refresh_copied_objects()

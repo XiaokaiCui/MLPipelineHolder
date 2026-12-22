@@ -59,6 +59,27 @@ _TRANSIENT_OS_ERRNOS = frozenset(
 _TRANSIENT_SQLITE_CODES = frozenset({5, 6, 7, 10, 13, 15})
 
 
+def _validate_clean_baseline_state(
+    error: Any, retryable: Any, attempts: Any
+) -> str | None:
+    if error is not None:
+        if not isinstance(error, str):
+            return "clean baseline error must be text or None"
+        if not error.strip():
+            return "clean baseline error must not be empty"
+    if not isinstance(retryable, bool):
+        return "clean baseline retryable flag must be boolean"
+    if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+        return "clean baseline attempt count must be a non-boolean non-negative integer"
+    if attempts > 0 and error is None:
+        return "clean baseline attempts require an error"
+    if retryable and error is None:
+        return "retryable clean baseline requires an error"
+    if retryable and attempts >= _MAX_AUTOMATIC_BASELINE_ATTEMPTS:
+        return "retryable clean baseline has reached the retry limit"
+    return None
+
+
 class _BaselineCaptureError(RegistrationError):
     """A baseline publication failure attributed to one pipeline."""
 
@@ -95,7 +116,7 @@ class _PendingStudyRestore:
 
 @dataclass
 class _PreparedCleanStart:
-    states: list[tuple[Any, Any, dict[str, Any]]]
+    states: list[tuple[Any, Any, dict[str, Any], dict[str, bool]]]
     staged_artifacts: list[tuple[Any, ArtifactRecord | TorchStateArtifactRecord]]
     rollback_dir: Path
     output_backups: list[tuple[Path, Path]]
@@ -117,6 +138,8 @@ class ReproducibilityMixin:
         _clean_baseline_retryable: bool = False
         _clean_baseline_attempts: int = 0
         manual_values: dict[str, Any] = {}
+        _constant_copy_policies: dict[str, bool] = {}
+        _pending_shared_constant_accesses: set[str] = set()
         run_history: list[Any] = []
         logger: Any = None
         artifact_store: Any = None
@@ -351,6 +374,7 @@ class ReproducibilityMixin:
                         f"Constant '{name}' cannot be independently snapshotted and "
                         f"restored: {type(exc).__name__}: {exc}"
                     ) from exc
+                entry["copy"] = bool(self._constant_copy_policies.get(name, False))
                 entry["generation"] = generation
                 manifest[name] = entry
         except BaseException:
@@ -563,18 +587,24 @@ class ReproducibilityMixin:
                 f"snapshot_constants() after repairing constants. {detail}"
             )
 
-    def _warn_baseline_retry_after_execution(self, pipelines: list[Any]) -> None:
-        changed = [
-            pipeline.full_path()
-            for pipeline in pipelines
-            if pipeline._clean_baseline_attempts > 0 and pipeline.run_history
-        ]
-        if changed:
-            self.logger.warning(
-                "Automatic constant baseline retry succeeded after execution had already "
-                f"run for {', '.join(changed)}; captured values reflect the state at retry "
-                "time and may differ from the values present before execution."
+    def _warn_shared_constant_baseline_capture(
+        self, pipelines: list[Any]
+    ) -> None:
+        for pipeline in pipelines:
+            affected = sorted(
+                name
+                for name in pipeline._pending_shared_constant_accesses
+                if name in pipeline.manual_values
+                and not pipeline._constant_copy_policies.get(name, False)
             )
+            if affected:
+                self.logger.warning(
+                    f"Automatic baseline capture succeeded for pipeline "
+                    f"'{pipeline.full_path()}' after shared constants {affected} were "
+                    "exposed to execution; the captured baseline reflects their current "
+                    "state, which may differ from their pre-execution state."
+                )
+            pipeline._pending_shared_constant_accesses.clear()
 
     def _ensure_constant_baselines(self, *, required: bool = False) -> None:
         """Capture missing baselines for the requested scope.
@@ -663,11 +693,7 @@ class ReproducibilityMixin:
                 self._log_automatic_baseline_failure(pipeline, exc, retryable=retryable)
                 return
             else:
-                retried = [
-                    pipeline for pipeline in pending
-                    if pipeline._clean_baseline_attempts > 0
-                ]
-                self._warn_baseline_retry_after_execution(retried)
+                self._warn_shared_constant_baseline_capture(pending)
                 for pipeline in pending:
                     self._clear_baseline_failure_state(pipeline)
                 return
@@ -680,6 +706,7 @@ class ReproducibilityMixin:
         self._capture_constant_baselines(pipelines)
         for pipeline in pipelines:
             self._clear_baseline_failure_state(pipeline)
+            pipeline._pending_shared_constant_accesses.clear()
 
     def snapshot_config(self) -> None:
         """Replace the definition-time configuration baseline for the root tree.
@@ -924,7 +951,8 @@ class ReproducibilityMixin:
     def _materialize_pending_studies(self, prepared: _PreparedCleanStart) -> None:
         """Persist managed Optuna baselines at commit time and collect their records."""
         constants_by_pipeline = {
-            id(pipeline): constants for pipeline, _, constants in prepared.states
+            id(pipeline): constants
+            for pipeline, _, constants, _ in prepared.states
         }
         for pending in prepared.pending_studies:
             self._backup_sqlite_database(prepared, pending.db_path)
@@ -1027,10 +1055,26 @@ class ReproducibilityMixin:
             raise RegistrationError(
                 "clean_start=True cannot run while object invalidation is forbidden"
             )
+        selected = self._iter_attached_pipelines()
+        for pipeline in selected:
+            issue = _validate_clean_baseline_state(
+                pipeline._clean_baseline_error,
+                pipeline._clean_baseline_retryable,
+                pipeline._clean_baseline_attempts,
+            )
+            if issue is not None:
+                raise RegistrationError(
+                    f"Invalid clean baseline state for '{pipeline.registration_name}': {issue}"
+                )
         self._ensure_constant_baselines(required=True)
         manifests: list[tuple[Any, Any, dict[str, dict[str, Any]]]] = []
-        for pipeline in self._iter_attached_pipelines():
-            manifest = pipeline._clean_constant_baseline or {}
+        for pipeline in selected:
+            manifest = pipeline._clean_constant_baseline
+            if manifest is None:
+                raise RegistrationError(
+                    f"Clean baseline unavailable for '{pipeline.registration_name}'; "
+                    "call snapshot_constants() after repairing constants"
+                )
             try:
                 config = pipeline._copy_definition_config(pipeline._clean_config_baseline)
                 for name, entry in manifest.items():
@@ -1038,6 +1082,10 @@ class ReproducibilityMixin:
                         raise RegistrationError(
                             f"Constant '{name}' has an unrestorable legacy baseline; "
                             "replace the constant and call snapshot_constants()"
+                        )
+                    if "copy" in entry and not isinstance(entry["copy"], bool):
+                        raise RegistrationError(
+                            f"Constant '{name}' has an invalid baseline copy policy"
                         )
                     pipeline._baseline_source(name, entry)
             except Exception as exc:
@@ -1058,6 +1106,7 @@ class ReproducibilityMixin:
         try:
             for pipeline, config, manifest in manifests:
                 constants: dict[str, Any] = {}
+                copy_policies: dict[str, bool] = {}
                 for name, entry in manifest.items():
                     value = pipeline._load_baseline_entry(name, entry)
                     if isinstance(value, (ArtifactRecord, TorchStateArtifactRecord)):
@@ -1070,7 +1119,8 @@ class ReproducibilityMixin:
                             "replace the constant and call snapshot_constants()"
                         )
                     constants[name] = value
-                prepared.states.append((pipeline, config, constants))
+                    copy_policies[name] = bool(entry.get("copy", False))
+                prepared.states.append((pipeline, config, constants, copy_policies))
             # Deferred optimization: these copies guarantee rollback safety but
             # temporarily require disk space proportional to the selected
             # subtree's disk-backed outputs. A staged-deletion design would
@@ -1114,7 +1164,7 @@ class ReproducibilityMixin:
             group_addresses = {
                 name: set(addresses) for name, addresses in root._optuna_study_group_addresses.items()
             }
-            old_constants = [(pipeline, tuple(pipeline.manual_values.values())) for pipeline, _, _ in prepared.states]
+            old_constants = [(pipeline, tuple(pipeline.manual_values.values())) for pipeline, _, _, _ in prepared.states]
         except BaseException:
             self._discard_prepared_artifacts(prepared)
             raise
@@ -1127,15 +1177,17 @@ class ReproducibilityMixin:
             if self.nodes:
                 self._invalidate_from_priority(self._sorted_nodes()[0].execution_priority)
             self._invalidate_all_outputs()
-            for pipeline, config, constants in prepared.states:
+            for pipeline, config, constants, copy_policies in prepared.states:
                 if not pipeline._is_atom:
                     pipeline._config = config
                 pipeline.manual_values = constants
+                pipeline._constant_copy_policies = dict(copy_policies)
+                pipeline._pending_shared_constant_accesses.clear()
                 pipeline._unload_from_memory()
                 pipeline._inspection_copy_skipped.clear()
                 pipeline._expression_runtime_namespace_cache = None
                 pipeline._gate_cleanup_predecided = True
-            for pipeline, _, _ in reversed(prepared.states):
+            for pipeline, _, _, _ in reversed(prepared.states):
                 pipeline._rebuild_visible_state(pipeline._incoming_parent_outputs())
             if self.parent_pipeline is not None:
                 self._resync_mirror_to_parent()

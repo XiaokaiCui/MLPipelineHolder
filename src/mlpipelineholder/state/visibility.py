@@ -175,6 +175,37 @@ class VisibilityMixin:
             return {}
         return self.parent_pipeline._visible_manual_values_before_priority(self.execution_priority)
 
+    def _incoming_parent_constant_owners(self) -> dict[str, Any]:
+        if self.parent_pipeline is None or self.execution_priority is None:
+            return {}
+        return self.parent_pipeline._visible_constant_owners_before_priority(
+            self.execution_priority
+        )
+
+    def _visible_constant_owners_before_priority(
+        self, priority: float | None
+    ) -> dict[str, Any]:
+        owners = dict(self._incoming_parent_constant_owners())
+        for name in self.manual_values:
+            owners[name] = self
+        if priority is None:
+            return owners
+        for node in self._sorted_nodes():
+            if node.execution_priority >= priority:
+                break
+            if _is_child_pipeline(node):
+                for name in node.manual_values:
+                    owners[name] = node
+        return owners
+
+    def _ancestor_constant_owner(self, variable_name: str) -> Any | None:
+        current = self.parent_pipeline
+        while current is not None:
+            if variable_name in current.manual_values:
+                return current
+            current = current.parent_pipeline
+        return None
+
     def _visible_manual_values_before_priority(self, priority: float | None) -> dict[str, Any]:
         visible = dict(self._incoming_parent_manual_values())
         visible.update(self.manual_values)

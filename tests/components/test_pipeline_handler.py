@@ -290,6 +290,65 @@ def produce_json() -> dict[str, int]:
     return {"value": 1}
 
 
+def mutate_object_payload(payload: dict[str, float]) -> float:
+    payload["weight"] = 9.0
+    return payload["weight"]
+
+
+def mutate_two_constant_payloads(
+    copied: dict[str, float], shared: dict[str, float]
+) -> tuple[float, float]:
+    copied["weight"] = 9.0
+    shared["weight"] = 9.0
+    return copied["weight"], shared["weight"]
+
+
+def mutate_then_raise(payload: dict[str, list[int]]) -> int:
+    payload["items"].append(2)
+    raise RuntimeError("boom after mutation")
+
+
+def alias_constant_arguments(first: list[int], second: list[int]) -> int:
+    if first is not second:
+        raise AssertionError("aliased arguments must share the invocation copy")
+    first.append(9)
+    return len(second)
+
+
+def mutate_list_constant(payload: list[int]) -> int:
+    payload.append(9)
+    return len(payload)
+
+
+def mutate_gate_constant(payload: list[int]) -> bool:
+    payload.append(9)
+    return True
+
+
+class SharedReturnCopy:
+    def __deepcopy__(self, memo: dict[int, Any]) -> "SharedReturnCopy":
+        return self
+
+
+class ToggleFailureCopy:
+    fail_on_copy = False
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "ToggleFailureCopy":
+        if type(self).fail_on_copy:
+            raise TypeError("execution copy disabled")
+        return ToggleFailureCopy()
+
+
+def mutate_tensor_constant(tensor: Any) -> float:
+    tensor.add_(1)
+    return float(tensor.item())
+
+
+def optimize_study_constant(study: Any) -> int:
+    study.optimize(lambda trial: trial.suggest_float("x", 0, 1), n_trials=1)
+    return len(study.trials)
+
+
 def produce_mixed_key_mapping() -> dict[int | str, str]:
     return {1: "integer", "1": "string"}
 
@@ -5208,11 +5267,17 @@ class StrictModeTests(unittest.TestCase):
 
     def test_set_constant_value_copy_false_keeps_reference(self) -> None:
         with TemporaryDirectory() as temp_dir:
-            pipeline = PipelineHandler("nocopy", {}, Path(temp_dir))
+            tmp_path = Path(temp_dir)
+            pipeline = PipelineHandler("nocopy", {}, tmp_path)
             payload = {"weight": 1.0}
             pipeline.set_constant_value("c", payload, copy=False)
             payload["weight"] = 2.5
             self.assertEqual(pipeline.get_constant_value("c")["weight"], 2.5)
+            log_text = (tmp_path / "metadata" / "pipeline.log").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("copy=False", log_text)
+            self.assertIn("mutated", log_text)
 
     def test_set_constant_value_immutable_skips_copy(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -5270,19 +5335,237 @@ class StrictModeTests(unittest.TestCase):
             )
             self.assertIn("deeply copied", log_text)
 
-    def test_set_constant_value_copy_fallback_warns(self) -> None:
+    def test_set_constant_value_copy_failure_raises_without_replacing(self) -> None:
         with TemporaryDirectory() as temp_dir:
             pipeline = PipelineHandler("copy-warn", {}, Path(temp_dir) / "project")
+            original = [1]
+            pipeline.set_constant_value("u", original)
 
             class Uncopyable:
                 def __deepcopy__(self, memo):
                     raise TypeError("cannot copy")
 
-            value = Uncopyable()
-            pipeline.set_constant_value("u", value)
-            self.assertIs(pipeline.get_constant_value("u"), value)
-            log_text = (Path(temp_dir) / "project" / "metadata" / "pipeline.log").read_text()
-            self.assertIn("stored by reference", log_text)
+            with self.assertRaisesRegex(PersistenceError, "Cannot create an isolated copy"):
+                pipeline.set_constant_value("u", Uncopyable())
+            self.assertEqual(pipeline.get_constant_value("u"), [1])
+            self.assertTrue(pipeline._constant_copy_policies["u"])
+
+    def test_copy_true_constant_is_copied_for_function_and_getter(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("copy-use", {}, Path(temp_dir))
+            payload = {"weight": 1.0}
+            pipeline.set_constant_value("payload", payload)
+            block = pipeline.add_block("mutator", 1)
+            block.register_function(mutate_object_payload, ["seen"])
+            pipeline.run_all()
+            self.assertEqual(pipeline.get_value("seen"), 9.0)
+            self.assertEqual(pipeline.manual_values["payload"], {"weight": 1.0})
+            first = pipeline.get_constant_value("payload")
+            second = pipeline.get_constant_value("payload")
+            self.assertIsNot(first, second)
+            first["weight"] = 5.0
+            self.assertEqual(pipeline.get_constant_value("payload"), {"weight": 1.0})
+
+    def test_copy_false_constant_is_shared_with_execution(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("nocopy-use", {}, Path(temp_dir))
+            payload = {"weight": 1.0}
+            pipeline.set_constant_value("payload", payload, copy=False)
+            block = pipeline.add_block("mutator", 1)
+            block.register_function(mutate_object_payload, ["seen"])
+            pipeline.run_all()
+            self.assertEqual(pipeline.get_value("seen"), 9.0)
+            self.assertEqual(pipeline.manual_values["payload"], {"weight": 9.0})
+            self.assertIs(pipeline.get_constant_value("payload"), payload)
+
+    def test_copy_true_constant_aliases_arguments_within_invocation(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("alias-use", {}, Path(temp_dir))
+            pipeline.set_constant_value("payload", [1])
+            block = pipeline.add_block("alias", 1)
+            block.register_function(
+                alias_constant_arguments,
+                ["size"],
+                param_mapping={"first": "payload", "second": "payload"},
+            )
+            pipeline.run_all()
+            self.assertEqual(pipeline.get_value("size"), 2)
+            self.assertEqual(pipeline.get_constant_value("payload"), [1])
+
+    def test_copy_true_constant_expression_and_gate_copies(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("expr-gate-copy", {}, Path(temp_dir))
+            pipeline.set_constant_value("payload", [1])
+            pipeline.set_gate_block(mutate_gate_constant)
+            block = pipeline.add_block("expression", 1)
+            block.register_expression(
+                "result = payload.append(9) or len(payload)"
+            )
+            pipeline.run_all()
+            self.assertEqual(pipeline.get_value("result"), 2)
+            self.assertEqual(pipeline.get_constant_value("payload"), [1])
+
+    def test_copy_true_tuple_and_object_array_are_recursively_isolated(self) -> None:
+        try:
+            import numpy as np
+            import pandas as pd
+        except ModuleNotFoundError:
+            self.skipTest("numpy and pandas are required")
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("nested-copy", {}, Path(temp_dir))
+            nested = ([1], [2])
+            array = np.empty(2, dtype=object)
+            array[0] = [3]
+            array[1] = {"value": [4]}
+            frame = pd.DataFrame({"items": [[5], [6]]})
+            pipeline.set_constant_value("nested", nested)
+            pipeline.set_constant_value("array", array)
+            pipeline.set_constant_value("frame", frame)
+            nested[0].append(9)
+            array[0].append(9)
+            frame.iloc[0, 0].append(9)
+            self.assertEqual(pipeline.get_constant_value("nested"), ([1], [2]))
+            self.assertEqual(pipeline.get_constant_value("array")[0], [3])
+            self.assertEqual(pipeline.get_constant_value("array")[1], {"value": [4]})
+            self.assertEqual(pipeline.get_constant_value("frame").iloc[0, 0], [5])
+
+    def test_mutable_custom_copy_returning_self_raises(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("self-copy", {}, Path(temp_dir))
+            with self.assertRaisesRegex(PersistenceError, "returned the original object"):
+                pipeline.set_constant_value("value", SharedReturnCopy())
+
+    def test_execution_copy_failure_raises_before_callable(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("exec-copy-fail", {}, Path(temp_dir))
+            value = ToggleFailureCopy()
+            ToggleFailureCopy.fail_on_copy = False
+            pipeline.set_constant_value("payload", value)
+            ToggleFailureCopy.fail_on_copy = True
+            block = pipeline.add_block("block", 1)
+            block.register_function(mutate_object_payload, ["seen"])
+            try:
+                with self.assertRaisesRegex(PersistenceError, "Cannot create an isolated copy"):
+                    pipeline.run_all()
+                self.assertNotIn("seen", pipeline.para_value_dict)
+            finally:
+                ToggleFailureCopy.fail_on_copy = False
+
+    def test_child_copy_policy_override_resolves_value_and_policy_together(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp_path = Path(temp_dir)
+            root = PipelineHandler("root", {}, tmp_path / "root")
+            child = PipelineHandler("child", {}, tmp_path / "child")
+            root.set_constant_value("data", [1])
+            child.set_constant_value("data", [2], copy=False)
+            block = child.add_block("mutator", 1)
+            block.register_function(
+                mutate_list_constant,
+                ["size"],
+                param_mapping={"payload": "data"},
+            )
+            root.add_child_pipeline(child, 1)
+            root.run_all()
+            self.assertEqual(child.get_value("size"), 2)
+            self.assertEqual(child.manual_values["data"], [2, 9])
+            self.assertEqual(root.manual_values["data"], [1])
+            self.assertTrue(root._constant_copy_policies["data"])
+            self.assertFalse(child._constant_copy_policies["data"])
+
+    def test_parent_copy_true_constant_is_protected_in_child_execution(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp_path = Path(temp_dir)
+            root = PipelineHandler("root", {}, tmp_path / "root")
+            child = PipelineHandler("child", {}, tmp_path / "child")
+            root.set_constant_value("data", [1])
+            block = child.add_block("mutator", 1)
+            block.register_function(
+                mutate_list_constant,
+                ["size"],
+                param_mapping={"payload": "data"},
+            )
+            root.add_child_pipeline(child, 1)
+            root.run_all()
+            self.assertEqual(child.get_value("size"), 2)
+            self.assertEqual(root.manual_values["data"], [1])
+            self.assertEqual(root.get_constant_value("data"), [1])
+
+    def test_copy_policy_round_trips_and_controls_execution_after_load(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            tmp_path = Path(temp_dir)
+            pipeline = PipelineHandler("copy-flags", {}, tmp_path / "root")
+            pipeline.set_constant_value("copied", {"weight": 1.0})
+            pipeline.set_constant_value("shared", {"weight": 1.0}, copy=False)
+            block = pipeline.add_block("mutator", 1)
+            block.register_function(
+                mutate_two_constant_payloads, ["copied_seen", "shared_seen"]
+            )
+            save_dir = tmp_path / "bundle"
+            pipeline.save_pipeline(save_dir)
+            loaded = PipelineHandler.load_pipeline(
+                save_dir, forced_deleting=True, trust_project=True
+            )
+            self.assertTrue(loaded._constant_copy_policies["copied"])
+            self.assertFalse(loaded._constant_copy_policies["shared"])
+            loaded.run_all()
+            self.assertEqual(loaded.manual_values["copied"], {"weight": 1.0})
+            self.assertEqual(loaded.manual_values["shared"], {"weight": 9.0})
+
+    def test_stateful_callable_copy_policy(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("callable-copy", {}, Path(temp_dir))
+
+            def stateful(value: int) -> int:
+                return value + 1
+
+            stateful.marker = [1]
+            with self.assertRaisesRegex(PersistenceError, "Cannot create an isolated copy"):
+                pipeline.set_constant_value("callable_constant", stateful)
+            pipeline.set_constant_value("callable_constant", stateful, copy=False)
+            self.assertIs(pipeline.get_constant_value("callable_constant"), stateful)
+
+    def test_copy_true_dask_collection_is_not_silently_shared(self) -> None:
+        try:
+            import dask.dataframe as dd
+            import pandas as pd
+        except ModuleNotFoundError:
+            self.skipTest("dask and pandas are required")
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("dask-copy", {}, Path(temp_dir))
+            frame = dd.from_pandas(pd.DataFrame({"value": [1]}), npartitions=1)
+            with self.assertRaisesRegex(PersistenceError, "Dask collections"):
+                pipeline.set_constant_value("frame", frame)
+
+    def test_copy_true_optuna_study_is_isolated_during_execution(self) -> None:
+        try:
+            import optuna
+        except ImportError:
+            self.skipTest("optuna is required")
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("study-copy", {}, Path(temp_dir))
+            study = optuna.create_study(study_name="constant")
+            study.optimize(lambda trial: trial.suggest_float("x", 0, 1), n_trials=1)
+            pipeline.set_constant_value("study", study)
+            block = pipeline.add_block("optimizer", 1)
+            block.register_function(optimize_study_constant, ["trials"])
+            pipeline.run_all()
+            self.assertEqual(pipeline.get_value("trials"), 2)
+            self.assertEqual(len(pipeline.get_constant_value("study").trials), 1)
+
+    def test_copy_true_torch_tensor_is_isolated_during_execution(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch is required")
+        with TemporaryDirectory() as temp_dir:
+            pipeline = PipelineHandler("torch-copy", {}, Path(temp_dir))
+            tensor = torch.tensor([1.0])
+            pipeline.set_constant_value("tensor", tensor)
+            block = pipeline.add_block("mutator", 1)
+            block.register_function(mutate_tensor_constant, ["value"])
+            pipeline.run_all()
+            self.assertEqual(pipeline.get_value("value"), 2.0)
+            self.assertEqual(pipeline.get_constant_value("tensor").item(), 1.0)
 
     def test_set_value_deep_copies_mutable_object(self) -> None:
         with TemporaryDirectory() as temp_dir:
@@ -5479,11 +5762,12 @@ class StrictModeTests(unittest.TestCase):
                     Path(temp_dir),
                 )
 
-    def test_set_constant_value_still_allows_unpicklable(self) -> None:
+    def test_set_constant_value_allows_unpicklable_with_copy_false(self) -> None:
         with TemporaryDirectory() as temp_dir:
             pipeline = PipelineHandler("const", {}, Path(temp_dir))
-            pipeline.set_constant_value("bad", build_unserializable_object())
-            self.assertIsNotNone(pipeline.get_constant_value("bad"))
+            value = build_unserializable_object()
+            pipeline.set_constant_value("bad", value, copy=False)
+            self.assertIs(pipeline.get_constant_value("bad"), value)
 
     def test_set_constant_value_raises_on_visible_config_collision(self) -> None:
         with TemporaryDirectory() as temp_dir:

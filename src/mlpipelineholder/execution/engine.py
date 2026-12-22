@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from ..core.models import ArtifactRecord, RunRecord
-from ..exceptions import ExecutionError, RegistrationError, ResolutionError
+from ..exceptions import ExecutionError, PersistenceError, RegistrationError, ResolutionError
 from ..integrations.optuna.api import StudyArtifactOptions
 from ..integrations.optuna.support import is_optuna_study
 from ..state.output_pointers import OutputAddress, OutputPointer
@@ -409,7 +409,14 @@ class EngineMixin:
                 self.logger.log_exception(exc, f"Failed {mode} with run_id={run_id}: {exc}")
             if isinstance(
                 exc,
-                (ExecutionError, ResolutionError, RegistrationError, KeyboardInterrupt, SystemExit),
+                (
+                    ExecutionError,
+                    PersistenceError,
+                    ResolutionError,
+                    RegistrationError,
+                    KeyboardInterrupt,
+                    SystemExit,
+                ),
             ):
                 raise
             raise ExecutionError("Pipeline execution failed") from exc

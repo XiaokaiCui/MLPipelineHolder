@@ -4,6 +4,7 @@ from typing import Any, TYPE_CHECKING
 
 from ..exceptions import ExecutionError, RegistrationError
 from .function_registry import inspect_input_names, resolve_callable
+from .context import ConstantInvocationContext, user_code_scope
 from ..core.models import FunctionRegistration
 
 if TYPE_CHECKING:
@@ -55,13 +56,28 @@ class GateBlock:
             )
             return value == self.expected_value
 
+        visible_constants = self.parent._visible_manual_values_before_priority(None)
+        visible_constant_owners = (
+            self.parent._visible_constant_owners_before_priority(None)
+        )
+        gate_visible_outputs = {
+            name: value
+            for name, value in visible_outputs.items()
+            if name not in visible_constants
+        }
+        constant_context = ConstantInvocationContext()
         positional_args, keyword_args, _ = self.parent._prepare_call_arguments(
             self.registration,
             overrides,
-            visible_outputs,
+            gate_visible_outputs,
             parent_config,
+            visible_constants=visible_constants,
+            visible_constant_owners=visible_constant_owners,
+            constant_context=constant_context,
         )
-        result = self.registration.callable_obj(*positional_args, **keyword_args)
+        constant_context.mark_exposed()
+        with user_code_scope("execution"):
+            result = self.registration.callable_obj(*positional_args, **keyword_args)
         if not isinstance(result, bool):
             raise ExecutionError("Gate block must return a boolean value")
         return result == self.expected_value
