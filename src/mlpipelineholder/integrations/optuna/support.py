@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import os
 import pickle
 import sys
@@ -260,6 +261,42 @@ def save_study_artifact(
     if options.owner_key is not None:
         metadata["study_owner_key"] = options.owner_key
     return metadata
+
+
+def isolate_study(study: OptunaStudy) -> OptunaStudy:
+    optuna = _load_optuna()
+    module = import_module("optuna")
+    storages = getattr(module, "storages", None)
+    storage_type = getattr(storages, "InMemoryStorage", None)
+    copy_study = getattr(module, "copy_study", None)
+    if not callable(copy_study) or storage_type is None:
+        raise PersistenceError(
+            "Installed Optuna version does not support isolating a Study constant"
+        )
+    source_storage = getattr(study, "_storage", None)
+    if source_storage is None:
+        raise PersistenceError("Optuna Study constant does not expose its storage")
+    try:
+        storage = storage_type()
+        copy_study(
+            from_study_name=study.study_name,
+            from_storage=source_storage,
+            to_storage=storage,
+            to_study_name=study.study_name,
+        )
+        sampler = copy.deepcopy(study.sampler)
+        return optuna.load_study(
+            study_name=study.study_name,
+            storage=storage,
+            sampler=sampler,
+        )
+    except PersistenceError:
+        raise
+    except Exception as exc:
+        raise PersistenceError(
+            f"Cannot create an isolated copy of Optuna Study '{study.study_name}': "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
 
 
 def load_study_artifact(

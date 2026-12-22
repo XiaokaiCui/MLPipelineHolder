@@ -62,6 +62,12 @@ class PlaceholderRecoveryMixin:
             *,
             _gate_cache: _GateStatusCache | None = None,
         ) -> dict[str, Any]: ...
+        def _visible_value_origins_before_priority(
+            self,
+            priority: float | None,
+            upstream_outputs: dict[str, Any] | None = None,
+            upstream_origins: dict[str, Any] | None = None,
+        ) -> dict[str, Any]: ...
         def _unresolvable_input_gate_off_reason(
             self, input_name: str, *, _gate_cache: _GateStatusCache | None = None
         ) -> str: ...
@@ -270,6 +276,9 @@ class PlaceholderRecoveryMixin:
                 visible_outputs,
                 overrides={},
                 parent_config=parent_config,
+                visible_value_origins=self._visible_value_origins_before_priority(
+                    node.execution_priority
+                ),
             )
         except (KeyboardInterrupt, SystemExit):
             run_record.status = "failed"

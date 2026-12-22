@@ -19,6 +19,14 @@ def produce_none(seed: int) -> None:
     return None
 
 
+def produce_one() -> int:
+    return 1
+
+
+def produce_two() -> int:
+    return 2
+
+
 def add_block(
     pipeline: PipelineHandler,
     registration_name: str,
@@ -246,6 +254,73 @@ class ValueSyncProvenanceTests(unittest.TestCase):
             self.assertEqual(grandchild.get_value("x"), 9)
             self.assertEqual(child.get_value("x"), 9)
             self.assertEqual(parent.get_value("x"), 9)
+
+
+class UpstreamOwnerResolutionTests(unittest.TestCase):
+    def _deep_tree(self, root_path: Path, *, upstream_block: bool = False):
+        root = PipelineHandler("quant", {}, root_path / "quant")
+        pre = None
+        if upstream_block:
+            root.add_block("root_source", 5).register_function(produce_one, ["v"])
+        else:
+            pre = PipelineHandler("preprocess", {}, root_path / "preprocess")
+            pre.add_block("produce", 1).register_function(produce_one, ["v"])
+            root.add_child_pipeline(pre, 5)
+        post = PipelineHandler("postprocess", {}, root_path / "postprocess")
+        post.add_block("produce", 1).register_function(produce_two, ["v"])
+        momentum = PipelineHandler("momentum", {}, root_path / "momentum")
+        stock = PipelineHandler("momentum_stock", {}, root_path / "stock")
+        training = PipelineHandler("training_testing", {}, root_path / "training")
+        stock.add_child_pipeline(training, 130)
+        momentum.add_child_pipeline(stock, 20)
+        root.add_child_pipeline(momentum, 40)
+        root.add_child_pipeline(post, 50)
+        root.run_all()
+        return root, pre, post, training
+
+    def test_set_value_uses_nearest_upstream_child_not_downstream_sibling(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root, pre, post, training = self._deep_tree(Path(temp_dir))
+            assert pre is not None
+
+            training.set_value("v", 99)
+
+            self.assertEqual(pre.get_value("v"), 99)
+            self.assertEqual(post.get_value("v"), 2)
+            self.assertEqual(training.get_value("v"), 99)
+            # The root's visible value is still the later downstream producer.
+            self.assertEqual(root.get_value("v"), 2)
+
+    def test_set_value_uses_ancestor_block_not_downstream_child(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root, _, post, training = self._deep_tree(
+                Path(temp_dir), upstream_block=True
+            )
+
+            training.set_value("v", 99)
+
+            self.assertEqual(root.get_node_output("root_source", "v"), 99)
+            self.assertEqual(post.get_value("v"), 2)
+            self.assertEqual(training.get_value("v"), 99)
+
+    def test_upstream_owner_search_rejects_downstream_only_producer(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            root_path = Path(temp_dir)
+            root = PipelineHandler("quant", {}, root_path / "quant")
+            post = PipelineHandler("postprocess", {}, root_path / "postprocess")
+            post.add_block("produce", 1).register_function(produce_two, ["v"])
+            momentum = PipelineHandler("momentum", {}, root_path / "momentum")
+            stock = PipelineHandler("momentum_stock", {}, root_path / "stock")
+            training = PipelineHandler("training_testing", {}, root_path / "training")
+            stock.add_child_pipeline(training, 130)
+            momentum.add_child_pipeline(stock, 20)
+            root.add_child_pipeline(momentum, 40)
+            root.add_child_pipeline(post, 50)
+            root.run_all()
+
+            with self.assertRaisesRegex(ResolutionError, "Unknown pipeline value"):
+                training.set_value("v", 99)
+            self.assertEqual(post.get_value("v"), 2)
 
 
 if __name__ == "__main__":

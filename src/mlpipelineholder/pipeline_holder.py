@@ -70,6 +70,7 @@ from .exceptions import (
     ResolutionError,
 )
 from .execution.arguments import ArgumentMixin
+from .execution.context import ConstantInvocationContext, user_code_scope
 from .execution.engine import EngineMixin
 from .execution.inspection import (
     DEFAULT_INSPECTION_MEMORY_SAFETY_MARGIN,
@@ -90,6 +91,7 @@ from .execution.registration import AtomRegistrationMixin, RegistrationMixin
 from .presentation.print_capture import PrintCaptureMixin
 from .state.topology import TopologyMixin
 from .presentation.description import DescriptionMixin
+from .presentation.graph import GraphMixin
 from .presentation.logger import PipelineLogger
 from .core.configuration import ConfigurationMixin
 from .core.runtime_controls import RuntimeControlsMixin
@@ -153,6 +155,7 @@ class PipelineHolder(
     RegistrationMixin,
     AtomRegistrationMixin,
     DescriptionMixin,
+    GraphMixin,
     EngineMixin,
     InspectionMixin,
     ArgumentMixin,
@@ -292,6 +295,8 @@ class PipelineHolder(
             self._clean_config_baseline = self._copy_definition_config(self._config)
             self._clean_constant_baseline: dict[str, dict[str, Any]] | None = None
             self._clean_baseline_error: str | None = None
+            self._clean_baseline_retryable = False
+            self._clean_baseline_attempts = 0
             self.strict_mode = bool(strict_mode)
             self._suppress_strict_validation = False
             self._invalidation_forbidden = False
@@ -312,6 +317,8 @@ class PipelineHolder(
             self._overridden_outputs: dict[str, OutputAddress] = {}
 
             self.manual_values: dict[str, Any] = {}
+            self._constant_copy_policies: dict[str, bool] = {}
+            self._pending_shared_constant_accesses: set[str] = set()
             self.para_value_dict: dict[str, Any] = {}
             self.artifact_registry: dict[str, ArtifactRecord] = {}
             self.producer_outputs: dict[str, dict[str, Any]] = {}
@@ -391,12 +398,13 @@ class PipelineHolder(
     def _create_execution_block(
         self, registration_name: str, execution_priority: float,
         *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        description: str | None = None,
     ) -> Any:
         from .execution.block import ExecutionBlock
 
         return ExecutionBlock(
             self, registration_name, execution_priority,
-            exclude_self_outputs=exclude_self_outputs,
+            exclude_self_outputs=exclude_self_outputs, description=description,
         )
 
     @staticmethod
@@ -436,6 +444,22 @@ class PipelineHolder(
         if isinstance(node, PipelineHolder):
             raise RegistrationError(f"Registered node '{block_name}' is a child pipeline, not a block")
         return node
+
+    def set_node_description(self, node_name: str, description: str | None) -> None:
+        """Update block or atom graph text without changing its execution state."""
+        if description is not None and not isinstance(description, str):
+            raise RegistrationError("description must be text or None")
+        node = self._get_node_or_raise(node_name)
+        if isinstance(node, PipelineHolder):
+            if (
+                not node._is_atom or len(node.nodes) != 1
+                or not self._is_execution_block(node.nodes[0])
+            ):
+                raise RegistrationError(
+                    f"Node '{node_name}' is not a block or atom pipeline"
+                )
+            node = node.nodes[0]
+        node.description = description
 
     def get_child_pipeline(self, pipeline_name: str) -> "PipelineHolder":
         node = self.nodes_by_name.get(pipeline_name)
@@ -677,8 +701,15 @@ class PipelineHolder(
         pipeline: "PipelineHolder",
         gate: GateBlock,
     ) -> tuple[str, str | None]:
+        gate_origins = pipeline._incoming_parent_value_origins()
         if gate.config_field_name is not None:
             try:
+                visible_constants = pipeline._visible_manual_values_before_priority(None)
+                visible_constant_owners = (
+                    pipeline._visible_constant_owners_before_priority(None)
+                )
+                visible_value_origins = gate_origins
+                constant_context = ConstantInvocationContext()
                 value = pipeline._resolve_named_input(
                     gate.config_field_name,
                     gate.registration.function_name,
@@ -690,9 +721,17 @@ class PipelineHolder(
                     set(pipeline._incoming_parent_outputs()).union(
                         pipeline.list_declared_outputs()
                     ),
+                    visible_constants=visible_constants,
+                    visible_constant_owners=visible_constant_owners,
+                    visible_value_origins=visible_value_origins,
+                    constant_context=constant_context,
                 )
-                if value is None or value == gate.expected_value:
+                if value is None:
                     return "pass", None
+                constant_context.mark_exposed()
+                with user_code_scope("execution"):
+                    if value == gate.expected_value:
+                        return "pass", None
                 return "block", None
             except Exception as exc:
                 return "error", f"{type(exc).__name__}: {exc}"
@@ -701,6 +740,7 @@ class PipelineHolder(
                 {},
                 pipeline._incoming_parent_outputs(),
                 pipeline._ancestor_config_values(),
+                visible_value_origins=gate_origins,
             )
         except Exception as exc:
             return "error", f"{type(exc).__name__}: {exc}"
@@ -819,6 +859,7 @@ class PipelineHolder(
         overrides: dict[str, Any] | None,
         base_visible: dict[str, Any],
         parent_config: Any | None,
+        base_origins: dict[str, Any] | None = None,
     ) -> bool:
         """Return True when the gate fails and cleanup was declined.
 
@@ -831,7 +872,12 @@ class PipelineHolder(
             return False
         if not (self.producer_outputs or self.artifact_registry):
             return False
-        if self.gate_block.evaluate(overrides or {}, base_visible, parent_config):
+        if self.gate_block.evaluate(
+            overrides or {},
+            base_visible,
+            parent_config,
+            visible_value_origins=base_origins,
+        ):
             return False
         self._gate_cleanup_predecided = self._confirm_gate_cleanup(mode)
         return not self._gate_cleanup_predecided
@@ -980,6 +1026,174 @@ class PipelineHolder(
             memory_safety_margin=memory_safety_margin,
         )
 
+    def _select_node_registrations(
+        self,
+        path_parts: tuple[str, ...],
+        function_name: str | None,
+    ) -> tuple[
+        "PipelineHolder",
+        Any,
+        Any,
+        list[FunctionRegistration | ExpressionRegistration],
+    ]:
+        if not path_parts:
+            raise ValueError("At least one node path component must be provided")
+        if any(not isinstance(part, str) or not part.strip() for part in path_parts):
+            raise ValueError("Node path components must be non-empty strings")
+        if function_name is not None and (
+            not isinstance(function_name, str) or not function_name.strip()
+        ):
+            raise ValueError("function_name must be a non-empty string or None")
+
+        owner, node = self._resolve_target_path(path_parts)
+        path_label = owner.qualified_node_name(node.registration_name)
+        if isinstance(node, PipelineHolder):
+            if not node._is_atom:
+                raise ResolutionError(
+                    f"Node '{path_label}' is an ordinary child pipeline; "
+                    "select a block or atom within it"
+                )
+            if len(node.nodes) != 1 or isinstance(node.nodes[0], PipelineBase):
+                raise ResolutionError(
+                    f"Atom '{path_label}' does not have one internal block with "
+                    "unambiguous function output ownership"
+                )
+            block = node.nodes[0]
+        else:
+            block = node
+
+        registrations: list[FunctionRegistration | ExpressionRegistration] = [
+            registration
+            for registration in block.functions
+            if function_name is None or registration.function_name == function_name
+        ]
+        if function_name is not None and not registrations:
+            raise ResolutionError(
+                f"Node '{path_label}' has no function named '{function_name}'"
+            )
+        names: set[str] = set()
+        for registration in registrations:
+            if registration.function_name in names:
+                raise ResolutionError(
+                    f"Node '{path_label}' has multiple registrations named "
+                    f"'{registration.function_name}'; function output/input grouping "
+                    "would be ambiguous"
+                )
+            names.add(registration.function_name)
+        return owner, node, block, registrations
+
+    def get_node_outputs(
+        self,
+        *path_parts: str,
+        function_name: str | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Group currently retained, materialized node outputs by function name."""
+        owner, node, block, registrations = self._select_node_registrations(
+            path_parts, function_name
+        )
+        if isinstance(node, PipelineHolder):
+            holder = node
+            outputs = node.producer_outputs.get(block.registration_name, {})
+        else:
+            holder = owner
+            outputs = owner.producer_outputs.get(node.registration_name, {})
+
+        declarations: dict[str, int] = {}
+        for registration in block.functions:
+            names = (
+                registration.output_names
+                if isinstance(registration, ExpressionRegistration)
+                else registration.produced_output_names
+            )
+            for name in names:
+                declarations[name] = declarations.get(name, 0) + 1
+        for registration in registrations:
+            names = (
+                registration.output_names
+                if isinstance(registration, ExpressionRegistration)
+                else registration.produced_output_names
+            )
+            for name in names:
+                if name in outputs and declarations[name] > 1:
+                    raise ResolutionError(
+                        f"Output '{name}' in node "
+                        f"'{owner.qualified_node_name(node.registration_name)}' "
+                        "is declared by multiple functions and its producer "
+                        "cannot be identified"
+                    )
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for registration in registrations:
+            values: dict[str, Any] = {}
+            names = (
+                registration.output_names
+                if isinstance(registration, ExpressionRegistration)
+                else registration.produced_output_names
+            )
+            for name in names:
+                if name not in outputs:
+                    continue
+                value = outputs[name]
+                values[name] = holder._materialize_stored_value(
+                    value,
+                    f"Cannot get node output '{node.registration_name}.{name}': "
+                    f"it was saved as a placeholder ({value.reason}) and cannot "
+                    "be restored"
+                    if isinstance(value, (RuntimeValueReference, DataclassValueReference))
+                    else "",
+                )
+            grouped[registration.function_name] = values
+        return grouped
+
+    def get_node_inputs(
+        self,
+        *path_parts: str,
+        function_name: str | None = None,
+        overrides: dict[str, Any] | None = None,
+        strict_mode: bool | None = None,
+        allow_mutable_objects: bool = True,
+        memory_safety_margin: float = DEFAULT_INSPECTION_MEMORY_SAFETY_MARGIN,
+    ) -> dict[str, dict[str, Any]]:
+        """Group currently resolved node arguments by original parameter name."""
+        owner, node, block, registrations = self._select_node_registrations(
+            path_parts, function_name
+        )
+        if overrides and len(registrations) > 1:
+            raise ResolutionError(
+                "Non-empty overrides for a multi-function node require function_name"
+            )
+        grouped: dict[str, dict[str, Any]] = {}
+        for registration in registrations:
+            try:
+                if isinstance(node, PipelineHolder):
+                    inspection_target: Any = node
+                    resolved = inspection_target.inspect(
+                        function_name=registration.function_name,
+                        overrides=overrides,
+                        strict_mode=strict_mode,
+                        resolve_only=True,
+                        allow_mutable_objects=allow_mutable_objects,
+                        memory_safety_margin=memory_safety_margin,
+                    )
+                else:
+                    resolved = block._inspect_registration(
+                        function_name=registration.function_name,
+                        overrides=overrides,
+                        strict_mode=strict_mode,
+                        resolve_only=True,
+                        allow_mutable_objects=allow_mutable_objects,
+                        memory_safety_margin=memory_safety_margin,
+                        node_name=node.registration_name,
+                    )
+            except ResolutionError as exc:
+                raise ResolutionError(
+                    f"Cannot resolve inputs for function "
+                    f"'{registration.function_name}' in node "
+                    f"'{owner.qualified_node_name(node.registration_name)}': {exc}"
+                ) from exc
+            grouped[registration.function_name] = resolved.arguments
+        return grouped
+
     @staticmethod
     def _validate_integer_priority(priority: Any) -> int:
         if isinstance(priority, bool) or not isinstance(priority, int):
@@ -1031,6 +1245,9 @@ class PipelineHolder(
                         {},
                         self._visible_outputs_before_priority(node.execution_priority),
                         self.config_as_dict(),
+                        visible_value_origins=self._visible_value_origins_before_priority(
+                            node.execution_priority
+                        ),
                     )
                 except Exception:
                     return node
@@ -1168,6 +1385,7 @@ class PipelineHolder(
                 mode=f"run_until_parent:{child_name}",
                 overrides=overrides,
                 upstream_outputs=self._incoming_parent_outputs(),
+                upstream_origins=self._incoming_parent_value_origins(),
                 parent_config=self._ancestor_config_values(),
                 sync_parent_on_completion=False,
             )
@@ -1205,6 +1423,9 @@ class PipelineHolder(
                 mode=f"run_from_parent_tail:{child_name}",
                 overrides=overrides,
                 upstream_outputs=self._visible_outputs_before_priority(downstream_nodes[0].execution_priority),
+                upstream_origins=self._visible_value_origins_before_priority(
+                    downstream_nodes[0].execution_priority
+                ),
                 parent_config=self._ancestor_config_values(),
             )
         return child_run
@@ -1214,26 +1435,13 @@ class PipelineHolder(
         path_parts: tuple[str, ...],
         overrides: dict[str, Any] | None = None,
     ) -> RunRecord:
-        child_name = path_parts[0]
-        child_pipeline = self.get_child_pipeline(child_name)
-        child_priority = child_pipeline.execution_priority
-        if child_priority is None:
-            raise RegistrationError(f"Child pipeline '{child_name}' has no priority")
-        selected = [
-            candidate
-            for candidate in self._sorted_nodes()
-            if candidate.execution_priority < child_priority
-        ]
-        if selected:
-            self._execute_nodes(
-                selected,
-                mode=f"run_block_parent:{child_name}",
-                overrides=overrides,
-                upstream_outputs=self._incoming_parent_outputs(),
-                parent_config=self._ancestor_config_values(),
-                sync_parent_on_completion=False,
-            )
-        return child_pipeline.run_block(*path_parts[1:], overrides=overrides)
+        child_pipeline = self.get_child_pipeline(path_parts[0])
+        record = child_pipeline.run_block(*path_parts[1:], overrides=overrides)
+        # The selected node syncs its immediate parent's mirror. Propagate that
+        # mirror and downstream invalidation through any remaining ancestors
+        # without executing their earlier stages.
+        self._sync_attached_outputs_to_parent()
+        return record
 
     def _run_nested_until(
         self,
@@ -1256,6 +1464,7 @@ class PipelineHolder(
                 mode=f"run_until_parent:{child_pipeline.registration_name}",
                 overrides=overrides,
                 upstream_outputs=self._incoming_parent_outputs(),
+                upstream_origins=self._incoming_parent_value_origins(),
                 parent_config=self._ancestor_config_values(),
                 sync_parent_on_completion=False,
             )
@@ -1281,24 +1490,9 @@ class PipelineHolder(
         target_name: str,
         overrides: dict[str, Any] | None = None,
     ) -> RunRecord:
-        child_priority = child_pipeline.execution_priority
-        if child_priority is None:
-            raise RegistrationError(f"Child pipeline '{child_pipeline.registration_name}' has no priority")
-        selected = [
-            candidate
-            for candidate in self._sorted_nodes()
-            if candidate.execution_priority < child_priority
-        ]
-        if selected:
-            self._execute_nodes(
-                selected,
-                mode=f"run_block_parent:{child_pipeline.registration_name}",
-                overrides=overrides,
-                upstream_outputs=self._incoming_parent_outputs(),
-                parent_config=self._ancestor_config_values(),
-                sync_parent_on_completion=False,
-            )
-        return child_pipeline.run_block(target_name, overrides=overrides)
+        record = child_pipeline.run_block(target_name, overrides=overrides)
+        self._sync_attached_outputs_to_parent()
+        return record
 
     def _materialize_previous_node_inputs(
         self,

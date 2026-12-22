@@ -4,8 +4,6 @@
 
 I originally developed MLPipelineHolder for my own quantitative investing experiments because I found that the available alternatives were either more complex than I needed or not quite flexible enough for active experimentation.
 
-If those are not concerns for you, I would also recommend looking at [Apache Hamilton](https://hamilton.apache.org/) and [Kedro](https://github.com/kedro-org/kedro) if you have not already considered them. They are mature and capable frameworks with different strengths.
-
 If you have similar concerns to mine, however, MLPipelineHolder may be worth trying. It is designed to be adopted at almost any stage of experimentation without requiring you to rebuild your workflow from scratch. In many cases, an existing notebook can be converted into a pipeline-managed structure in less than 30 minutes while keeping most of its original organisation and logic.
 
 The idea is not to force an exploratory notebook into a rigid workflow, but to let you progressively turn the parts that have become mature into stable pipeline stages while keeping configurations, hyperparameters, functions, and pipeline structure easy to experiment with and change.
@@ -60,21 +58,29 @@ MLPipelineHolder organises workflows into explicit execution blocks and nested c
 - Reduce RAM usage by storing large artifacts on disk without sacrificing pipeline usability. Enable `memory_saving_mode` to release objects that are no longer needed (more effective when used together with `save_to_disk`).
 - Store arbitrary experiment objects in pipeline-managed storage, with logs and results recorded through the built-in logger and persisted alongside the pipeline.
 - Run a registered function or expression with temporary input overrides, inspect its resolved arguments, and explore alternative scenarios without committing the results or invalidating the pipeline.
-- Set an optional root seed and repeat a full run from definition-time configuration and snapshotted constant values with `pipeline.run_all(clean_start=True)`. Refresh those baselines explicitly with `pipeline.snapshot_config()` and `pipeline.snapshot_constants()`. Parallel functions and nondeterministic GPU operations may still differ.
+- Explore a read-only, interactive function graph with `show_graph("block_name")`, or use `graph_model("block_name")` for source-only provenance data without running functions, gates, or loading disk artifacts. Add plain-text node descriptions to blocks and atoms, and navigate the root execution order with Previous/Next node buttons.
+- Use a root-level random seed to control randomness across NumPy, PyTorch, and other supported frameworks, while automatic and manual snapshots help ensure consistent, reproducible pipeline execution.
 
 ### Example notebook
 
 Please refer to the [example notebook](https://githubtocolab.com/XiaokaiCui/MLPipelineHolder/blob/master/examples/comprehensive_pipeline.ipynb) to see the details.
 
-## Fastest way to start: collaborate with an LLM on your notebook
+## Fastest way to start: Convert Your Existing Notebook with AI
 
-If you already have a data modelling or analysis notebook, the fastest way to get started is to ask an LLM to convert it into a pipeline-managed workflow.
+You can use an AI coding assistant to convert an existing Jupyter notebook into an MLPipelineHolder-managed workflow. You do not need to learn the entire MLPipelineHolder API beforehand.
 
-This repository includes a notebook-oriented guide for the LLM agent:
+**How to get started:**
 
-- [`PIPELINE_CREATOR_SKILL.md`](https://github.com/XiaokaiCui/MLPipelineHolder/blob/master/PIPELINE_CREATOR_SKILL.md)
+1. Copy the prompt below into your preferred AI assistant.
+2. Attach your `.ipynb` or `.py` file, or provide an accessible notebook URL.
+3. Answer the workflow-specific questions raised by the AI.
+4. Review the proposed pipeline structure and converted code.
 
-The guide explains how to inspect your notebook, design pipeline scopes, identify persistence and memory requirements, and produce the converted code.
+**Recommended:** Upload your notebook directly as an `.ipynb` or `.py` file for the most reliable results.
+
+Google Colab and other hosted notebook links are also supported when your AI assistant has the necessary access capabilities.
+
+If your AI assistant cannot retrieve the conversion guide, download [PIPELINE_CREATOR_SKILL.md](https://raw.githubusercontent.com/XiaokaiCui/MLPipelineHolder/master/PIPELINE_CREATOR_SKILL.md) and attach it directly to your conversation.
 
 ### Low-pressure onboarding workflow
 
@@ -89,26 +95,45 @@ Copy and paste this prompt, filling in what you can:
 ```text
 I have a Jupyter notebook for data modelling or analysis that I want to convert into a pipeline-managed notebook using MLPipelineHolder.
 
-Repository:
+**Repository:**
 https://github.com/XiaokaiCui/MLPipelineHolder
 
-Please read the repository and the file `PIPELINE_CREATOR_SKILL.md` first. Then use that guidance to convert my notebook.
+**Conversion guide:**
+https://raw.githubusercontent.com/XiaokaiCui/MLPipelineHolder/master/PIPELINE_CREATOR_SKILL.md
 
-Here are my workflow details (rough answers are fine, or say "not sure" / "suggest for me"):
-- Group 1 (Intent and Context): Are we creating a new pipeline from scratch, or extending an existing saved parent pipeline? If extending, what is the parent path or structure?
-- Group 2 (Scope and Prefix): Which parts are shared vs workflow-local, and what prefix should we use for workflow-local config/values?
-- Group 3 (Large Objects): Which produced objects are expected to be large and should use save_to_disk? (Answer yes/no/not sure; suggest candidates for me.)
-- Group 4 (Memory Settings): Do you want memory_saving_mode or memory_profile_logging enabled? (Answer yes/no/not sure; suggest defaults for me.)
-- Group 5 (Persistence and Callables): Do you intend to save and reload the pipeline later, and where are your callables defined?
+Please read the full conversion guide first, consult the repository and API documentation as needed, and follow the guide to convert my notebook.
 
-Please inspect my code, propose likely large outputs and a scope plan, and then ask only a short batch of blocking or high-impact questions before writing the code.
+If your initial retrieval method fails, try other available methods before concluding that a source is inaccessible. Note that `.ipynb` files are JSON documents and can be downloaded and parsed directly if the document reader does not support them.
 
-Your final output must include:
-1. Structure Explanation: A short explanation of the proposed pipeline structure.
-2. Concise Conversion Manifest: The manifest detailing hierarchy, stage types, priorities, inputs/outputs, prefixes, and disk-backed outputs.
-3. Converted Code: The complete converted notebook code as one contiguous deliverable. Use one fenced code block if the script is reasonably short; otherwise, create one `.py` file and provide its path or link. Do not split the script into blocks that I must combine manually.
-4. Assumptions and Questions: Any assumptions made or blocking questions.
-5. Verification and Persistence Notes: Notes on how to verify the pipeline and any persistence limitations.
+If you still cannot access the required materials, ask me to upload them rather than proceeding based on assumptions.
+
+## Workflow Details and Conversion
+
+I may provide additional requirements or preferences. Where unspecified, use your judgement and choose sensible defaults.
+
+Inspect my notebook first and determine:
+
+- Pipeline structure, including whether to create a new pipeline or extend an existing one.
+- Shared and local configurations, values and prefixes.
+- Large objects, disk-backed storage and memory settings.
+- Save/reload requirements, callable definitions and external dependencies.
+
+Infer what you can from the notebook. Ask only necessary questions whose answers would materially affect the conversion and cannot be reliably inferred.
+
+When asking questions, assume I have no prior knowledge of MLPipelineHolder. Use plain language, briefly explain relevant library concepts or design choices where necessary, and recommend suitable defaults. Group necessary questions into one short batch.
+
+If everything is sufficiently clear, proceed directly without presenting a preliminary plan or asking for approval.
+
+Preserve the original notebook's behaviour and modelling logic unless otherwise requested. Verify API usage against the repository documentation or implementation.
+
+## Expected Output
+
+1. **Converted Code:** Complete, usable code in one code block or a single downloadable `.py` or `.ipynb` file.
+2. **Pipeline Structure:** A concise overview of the hierarchy, main stages and important configuration and data-flow decisions.
+3. **Important Notes:** Significant assumptions, changes, limitations and memory or persistence considerations, where relevant.
+4. **Usage and Verification:** Brief instructions for running and verifying the pipeline. Clearly state what has and has not been tested.
+
+Keep the output focused on what is useful for understanding, running and maintaining the converted pipeline. Avoid unnecessary details, exhaustive manifests and repetition.
 
 I will now provide my notebook/code.
 ```

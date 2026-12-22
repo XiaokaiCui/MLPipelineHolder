@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 import copy
+import functools
+import sys
+import types
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta, timezone
+from enum import Enum
+from pathlib import Path, PosixPath, PurePath, PurePosixPath, PureWindowsPath, WindowsPath
 from typing import TYPE_CHECKING, Any, overload
+from uuid import UUID
+from weakref import WeakKeyDictionary
 
 from ..core.constants import _IMMUTABLE_TYPES, _MISSING
 from ..core.models import (
@@ -14,8 +23,14 @@ from ..core.models import (
     RuntimeValueReference,
     TorchStateArtifactRecord,
 )
-from ..exceptions import ResolutionError
-from ..integrations.optuna.support import is_optuna_sampler, is_optuna_study
+from ..exceptions import PersistenceError, ResolutionError
+from ..execution.context import in_execution_code
+from ..integrations.optuna.support import (
+    OPTUNA_STUDY_SERIALIZER,
+    is_optuna_sampler,
+    is_optuna_study,
+    isolate_study,
+)
 from ..state.output_pointers import (
     OutputPointer,
     PointerResolutionError,
@@ -23,6 +38,19 @@ from ..state.output_pointers import (
 )
 
 from ..core.base import PipelineBase
+
+
+_CONSTANT_IMMUTABLE_EXACT_TYPES: tuple[type, ...] = (
+    PurePath,
+    PurePosixPath,
+    PureWindowsPath,
+    Path,
+    PosixPath,
+    WindowsPath,
+    UUID,
+    range,
+    timedelta,
+)
 
 
 def _is_child_pipeline(node: object) -> bool:
@@ -35,8 +63,14 @@ class ValueAccessMixin:
     if TYPE_CHECKING:
         para_value_dict: dict[str, Any] = {}
         manual_values: dict[str, Any] = {}
+        _constant_copy_policies: dict[str, bool] = {}
+        _pending_shared_constant_accesses: set[str] = set()
+        _clean_constant_baseline: dict[str, dict[str, Any]] | None = None
         producer_outputs: dict[str, dict[str, Any]] = {}
         artifact_registry: dict[str, Any] = {}
+        _optuna_study_provenance: WeakKeyDictionary[Any, tuple[str, str]] = (
+            WeakKeyDictionary()
+        )
         nodes_by_name: dict[str, Any] = {}
         registration_name: str = ""
         artifact_store: Any = None
@@ -48,6 +82,12 @@ class ValueAccessMixin:
         def _visible_output_names(self) -> set[str]: ...
         def _visible_constant_names(self) -> set[str]: ...
         def _incoming_parent_manual_values(self) -> dict[str, Any]: ...
+        def _visible_constant_owners_before_priority(
+            self, priority: float | None
+        ) -> dict[str, Any]: ...
+        def _record_shared_constant_access(self, variable_name: str) -> None: ...
+        def _preserve_managed_study_provenance(self, source: Any, target: Any) -> None: ...
+        def _root_pipeline(self) -> Any: ...
         def _select_node_at_or_below_priority(self, priority: int) -> Any: ...
         def _log_selected_node(
             self,
@@ -382,13 +422,924 @@ class ValueAccessMixin:
         visible.update(self.manual_values)
         if variable_name not in visible:
             raise ResolutionError(f"Unknown pipeline constant: {variable_name}")
-        value = visible[variable_name]
-        return self._materialize_stored_value(
-            value,
+        owner = self._visible_constant_owners_before_priority(None).get(variable_name)
+        if owner is None:
+            owner = self
+        raw_value = visible[variable_name]
+        copy_policy = bool(owner._constant_copy_policies.get(variable_name, False))
+        value = self._materialize_stored_value(
+            raw_value,
             f"Cannot get constant '{variable_name}': it was saved as a placeholder "
-            f"({value.reason}) and cannot be restored; reset it with set_constant_value"
-            if isinstance(value, (RuntimeValueReference, DataclassValueReference))
+            f"({raw_value.reason}) and cannot be restored; reset it with set_constant_value"
+            if isinstance(raw_value, (RuntimeValueReference, DataclassValueReference))
             else "",
+        )
+        if copy_policy:
+            if not (
+                isinstance(raw_value, ArtifactRecord)
+                and raw_value.serializer != OPTUNA_STUDY_SERIALIZER
+            ):
+                original_value = value
+                value = owner._isolate_constant_value(
+                    value, variable_name=variable_name
+                )
+                owner._preserve_managed_study_provenance(original_value, value)
+        elif in_execution_code():
+            owner._record_shared_constant_access(variable_name)
+        return value
+
+    def _preserve_managed_study_provenance(self, source: Any, target: Any) -> None:
+        if source is target or not (
+            is_optuna_study(source) and is_optuna_study(target)
+        ):
+            return
+        root = self._root_pipeline()
+        provenance = root._optuna_study_provenance.get(source)
+        if provenance is not None:
+            root._optuna_study_provenance[target] = provenance
+
+    def _record_shared_constant_access(self, variable_name: str) -> None:
+        if variable_name not in self.manual_values:
+            return
+        if self._constant_copy_policies.get(variable_name, False):
+            return
+        if self._clean_constant_baseline is not None:
+            return
+        self._pending_shared_constant_accesses.add(variable_name)
+
+    @classmethod
+    def _is_immutable_value(cls, value: Any) -> bool:
+        if isinstance(value, _IMMUTABLE_TYPES):
+            return True
+        if isinstance(value, (tuple, frozenset)):
+            return all(cls._is_immutable_value(item) for item in value)
+        return False
+
+    @classmethod
+    def _is_mutable_value(cls, value: Any) -> bool:
+        return not cls._is_immutable_value(value)
+
+    @classmethod
+    def _is_shared_constant_template(cls, value: Any) -> bool:
+        if isinstance(value, (type, types.ModuleType, Enum)):
+            return True
+        if type(value) is timezone:
+            return True
+        if type(value).__module__ == "zoneinfo" and type(value).__name__ == "ZoneInfo":
+            return True
+        return False
+
+    @classmethod
+    def _is_constant_immutable_value(cls, value: Any) -> bool:
+        if type(value) in _IMMUTABLE_TYPES:
+            return True
+        if type(value) in _CONSTANT_IMMUTABLE_EXACT_TYPES:
+            return True
+        if type(value) in (date, datetime, time):
+            if type(value) is date:
+                return True
+            tzinfo = value.tzinfo
+            return tzinfo is None or cls._is_shared_constant_template(tzinfo)
+        if type(value) is tuple or type(value) is frozenset:
+            return all(cls._is_constant_immutable_value(item) for item in value)
+        if type(value) is slice:
+            return all(
+                cls._is_constant_immutable_value(part)
+                for part in (value.start, value.stop, value.step)
+            )
+        return False
+
+    @classmethod
+    def _is_constant_mutable_value(cls, value: Any) -> bool:
+        return not (
+            cls._is_constant_immutable_value(value)
+            or cls._is_shared_constant_template(value)
+        )
+
+    @classmethod
+    def _callable_is_safely_reusable(cls, value: Any) -> bool:
+        if isinstance(value, (types.BuiltinFunctionType, types.BuiltinMethodType)):
+            owner_object = getattr(value, "__self__", None)
+            if owner_object is None or isinstance(owner_object, types.ModuleType):
+                return True
+            return cls._is_constant_immutable_value(owner_object)
+        if not isinstance(value, types.FunctionType):
+            return False
+        if value.__closure__:
+            return False
+        if getattr(value, "__dict__", None):
+            return False
+        defaults = value.__defaults__ or ()
+        if any(not cls._is_constant_immutable_value(item) for item in defaults):
+            return False
+        kwdefaults = value.__kwdefaults__ or {}
+        if any(not cls._is_constant_immutable_value(item) for item in kwdefaults.values()):
+            return False
+        return True
+
+    @classmethod
+    def _isolate_constant_value(
+        cls, value: Any, *, variable_name: str | None = None
+    ) -> Any:
+        return cls._isolate_constant_recursive(
+            value,
+            variable_name=variable_name,
+            memo={},
+            active=set(),
+        )
+
+    @classmethod
+    def _isolate_constant_recursive(
+        cls,
+        value: Any,
+        *,
+        variable_name: str | None,
+        memo: dict[int, Any],
+        active: set[int],
+    ) -> Any:
+        value_id = id(value)
+        if value_id in memo:
+            return memo[value_id]
+        if cls._is_constant_immutable_value(value) or cls._is_shared_constant_template(value):
+            return value
+        if isinstance(value, ArtifactRecord):
+            result = replace(
+                value,
+                metadata=cls._isolate_constant_recursive(
+                    value.metadata,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                ),
+            )
+            memo[value_id] = result
+            return result
+        if isinstance(value, TorchStateArtifactRecord):
+            result = replace(
+                value,
+                metadata=cls._isolate_constant_recursive(
+                    value.metadata,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                ),
+            )
+            memo[value_id] = result
+            return result
+        if isinstance(
+            value,
+            (
+                CallableValueReference,
+                RuntimeValueReference,
+                DataclassValueReference,
+                RuntimeCallableReference,
+            ),
+        ):
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"value of type {type(value).__name__} is an internal reference and cannot be isolated",
+            )
+        if is_optuna_study(value):
+            try:
+                result = isolate_study(value)
+            except MemoryError:
+                raise
+            except Exception as exc:
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"Optuna Study could not be isolated: {type(exc).__name__}: {exc}",
+                ) from exc
+            memo[value_id] = result
+            return result
+        if is_optuna_sampler(value):
+            raise cls._constant_isolation_error(
+                variable_name,
+                "Optuna sampler state cannot be independently isolated",
+            )
+        if type(value) is dict:
+            result_dict: dict[Any, Any] = {}
+            memo[value_id] = result_dict
+            for key, item in value.items():
+                copied_key = cls._isolate_constant_recursive(
+                    key,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+                copied_item = cls._isolate_constant_recursive(
+                    item,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+                result_dict[copied_key] = copied_item
+            return result_dict
+        if type(value) is list:
+            result_list: list[Any] = []
+            memo[value_id] = result_list
+            for item in value:
+                result_list.append(
+                    cls._isolate_constant_recursive(
+                        item,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                )
+            return result_list
+        if type(value) is set:
+            result_set: set[Any] = set()
+            memo[value_id] = result_set
+            for item in value:
+                result_set.add(
+                    cls._isolate_constant_recursive(
+                        item,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                )
+            return result_set
+        if type(value) is tuple:
+            if value_id in active:
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    "cyclic tuple references cannot be isolated safely",
+                )
+            active.add(value_id)
+            try:
+                items = [
+                    cls._isolate_constant_recursive(
+                        item,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for item in value
+                ]
+            finally:
+                active.discard(value_id)
+            if value_id in memo:
+                return memo[value_id]
+            result_tuple = tuple(items)
+            memo[value_id] = result_tuple
+            return result_tuple
+        if type(value) is frozenset:
+            if value_id in active:
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    "cyclic frozenset references cannot be isolated safely",
+                )
+            active.add(value_id)
+            try:
+                items = [
+                    cls._isolate_constant_recursive(
+                        item,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for item in value
+                ]
+            finally:
+                active.discard(value_id)
+            result_frozenset = frozenset(items)
+            memo[value_id] = result_frozenset
+            return result_frozenset
+        if type(value) is slice:
+            start = cls._isolate_constant_recursive(
+                value.start,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            stop = cls._isolate_constant_recursive(
+                value.stop,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            step = cls._isolate_constant_recursive(
+                value.step,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            result_slice = (
+                value
+                if start is value.start and stop is value.stop and step is value.step
+                else slice(start, stop, step)
+            )
+            memo[value_id] = result_slice
+            return result_slice
+        if type(value) in (datetime, time) and value.tzinfo is not None:
+            isolated_tzinfo = cls._isolate_constant_recursive(
+                value.tzinfo,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            if isolated_tzinfo is value.tzinfo:
+                return value
+            result_datetime = value.replace(
+                tzinfo=isolated_tzinfo,
+                fold=value.fold,
+            )
+            memo[value_id] = result_datetime
+            return result_datetime
+        pd = sys.modules.get("pandas")
+        if pd is not None and type(value) in (pd.DataFrame, pd.Series):
+            return cls._copy_pandas_isolated(
+                value,
+                pd,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+        np = sys.modules.get("numpy")
+        if np is not None and type(value) is np.ndarray:
+            return cls._copy_numpy_isolated(
+                value,
+                np,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+        dd = sys.modules.get("dask.dataframe")
+        if dd is not None and type(value) in (dd.DataFrame, dd.Series):
+            raise cls._constant_isolation_error(
+                variable_name,
+                "Dask collections cannot be independently isolated",
+            )
+        torch = sys.modules.get("torch")
+        if torch is not None:
+            torch_nn = sys.modules.get("torch.nn")
+            if torch_nn is not None and isinstance(value, torch_nn.Parameter):
+                if type(value) is not torch_nn.Parameter:
+                    raise cls._constant_isolation_error(
+                        variable_name,
+                        f"PyTorch Parameter subclass '{type(value).__name__}' cannot be isolated safely",
+                    )
+                return cls._copy_torch_parameter(
+                    value,
+                    torch_nn=torch_nn,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+            if type(value) is torch.Tensor:
+                return cls._copy_torch_tensor(
+                    value,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+            if isinstance(value, torch.Tensor):
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"PyTorch Tensor subclass '{type(value).__name__}' cannot be isolated safely",
+                )
+            if torch_nn is not None and isinstance(value, torch_nn.Module):
+                try:
+                    result_module = copy.deepcopy(value, memo)
+                except MemoryError:
+                    raise
+                except Exception as exc:
+                    raise cls._constant_isolation_error(
+                        variable_name,
+                        f"PyTorch module could not be copied: {type(exc).__name__}: {exc}",
+                    ) from exc
+                if result_module is value:
+                    raise cls._constant_isolation_error(
+                        variable_name,
+                        f"PyTorch module '{type(value).__name__}' returned the original object while copying",
+                    )
+                memo[value_id] = result_module
+                return result_module
+            torch_optim = sys.modules.get("torch.optim")
+            if torch_optim is not None and isinstance(value, torch_optim.Optimizer):
+                try:
+                    result_optimizer = copy.deepcopy(value, memo)
+                except MemoryError:
+                    raise
+                except Exception as exc:
+                    raise cls._constant_isolation_error(
+                        variable_name,
+                        f"PyTorch optimizer could not be copied: {type(exc).__name__}: {exc}",
+                    ) from exc
+                if result_optimizer is value:
+                    raise cls._constant_isolation_error(
+                        variable_name,
+                        f"PyTorch optimizer '{type(value).__name__}' returned the original object while copying",
+                    )
+                memo[value_id] = result_optimizer
+                return result_optimizer
+        if callable(value):
+            return cls._isolate_callable(
+                value,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+        try:
+            isolated = copy.deepcopy(value, memo)
+        except MemoryError:
+            raise
+        except Exception as exc:
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"{type(value).__name__} could not be copied: {type(exc).__name__}: {exc}",
+            ) from exc
+        if isolated is value:
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"{type(value).__name__} returned the original object while copying",
+            )
+        memo[value_id] = isolated
+        return isolated
+
+    @classmethod
+    def _copy_pandas_index_isolated(
+        cls,
+        index: Any,
+        pd: Any,
+        *,
+        variable_name: str | None,
+        memo: dict[int, Any],
+        active: set[int],
+    ) -> Any:
+        index_id = id(index)
+        if index_id in memo:
+            return memo[index_id]
+        if not type(index).__module__.startswith("pandas"):
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"pandas index type '{type(index).__name__}' cannot be isolated safely",
+            )
+        if index_id in active:
+            raise cls._constant_isolation_error(
+                variable_name,
+                "cyclic pandas index references cannot be isolated safely",
+            )
+        active.add(index_id)
+        try:
+            if type(index) is pd.MultiIndex:
+                levels = [
+                    cls._copy_pandas_index_isolated(
+                        level,
+                        pd,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for level in index.levels
+                ]
+                names = tuple(
+                    cls._isolate_constant_recursive(
+                        name,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for name in index.names
+                )
+                result = pd.MultiIndex(
+                    levels=levels,
+                    codes=[code.copy() for code in index.codes],
+                    names=list(names),
+                    sortorder=index.sortorder,
+                    verify_integrity=False,
+                )
+                memo[index_id] = result
+                return result
+            copied_name = cls._isolate_constant_recursive(
+                index.name,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            if type(index) is pd.RangeIndex:
+                result = pd.RangeIndex(
+                    index.start,
+                    index.stop,
+                    index.step,
+                    name=copied_name,
+                )
+                memo[index_id] = result
+                return result
+            if type(index) is pd.CategoricalIndex:
+                categories = cls._copy_pandas_index_isolated(
+                    index.categories,
+                    pd,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+                copied_codes = index.codes.copy()
+                categorical = pd.Categorical.from_codes(
+                    copied_codes,
+                    categories=categories,
+                    ordered=index.ordered,
+                )
+                result = pd.CategoricalIndex(
+                    categorical,
+                    name=copied_name,
+                )
+                memo[index_id] = result
+                return result
+            if index.dtype == object:
+                if type(index) is not pd.Index:
+                    raise cls._constant_isolation_error(
+                        variable_name,
+                        f"object pandas index type '{type(index).__name__}' cannot be isolated safely",
+                    )
+                labels = [
+                    cls._isolate_constant_recursive(
+                        label,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for label in index.tolist()
+                ]
+                result = pd.Index(
+                    labels,
+                    name=copied_name,
+                    dtype=index.dtype,
+                    tupleize_cols=False,
+                )
+                memo[index_id] = result
+                return result
+            if copied_name is index.name:
+                result = index.copy(deep=True)
+            else:
+                result = index.copy(deep=True).rename(copied_name)
+            memo[index_id] = result
+            return result
+        finally:
+            active.discard(index_id)
+
+    @classmethod
+    def _copy_pandas_isolated(
+        cls,
+        value: Any,
+        pd: Any,
+        *,
+        variable_name: str | None,
+        memo: dict[int, Any],
+        active: set[int],
+    ) -> Any:
+        value_id = id(value)
+        if type(value) is pd.Series:
+            result = value.copy(deep=True)
+            memo[value_id] = result
+            if value.dtype == object:
+                for row_index in range(len(value)):
+                    original = value.iat[row_index]
+                    copied = cls._isolate_constant_recursive(
+                        original,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    if copied is not original:
+                        result.iat[row_index] = copied
+            copied_index = cls._copy_pandas_index_isolated(
+                value.index,
+                pd,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            result.index = copied_index
+            copied_name = cls._isolate_constant_recursive(
+                value.name,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            result.name = copied_name
+            attrs = getattr(value, "attrs", None)
+            if isinstance(attrs, dict):
+                copied_attrs = cls._isolate_constant_recursive(
+                    attrs,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+                result.attrs = copied_attrs
+            return result
+        if type(value) is pd.DataFrame:
+            result = value.copy(deep=True)
+            memo[value_id] = result
+            for column_index in range(value.shape[1]):
+                if value.dtypes.iloc[column_index] == object:
+                    for row_index in range(value.shape[0]):
+                        original = value.iat[row_index, column_index]
+                        copied = cls._isolate_constant_recursive(
+                            original,
+                            variable_name=variable_name,
+                            memo=memo,
+                            active=active,
+                        )
+                        if copied is not original:
+                            result.iat[row_index, column_index] = copied
+            copied_index = cls._copy_pandas_index_isolated(
+                value.index,
+                pd,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            copied_columns = cls._copy_pandas_index_isolated(
+                value.columns,
+                pd,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            result.index = copied_index
+            result.columns = copied_columns
+            attrs = getattr(value, "attrs", None)
+            if isinstance(attrs, dict):
+                copied_attrs = cls._isolate_constant_recursive(
+                    attrs,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+                result.attrs = copied_attrs
+            return result
+        return cls._isolate_constant_recursive(
+            value,
+            variable_name=variable_name,
+            memo=memo,
+            active=active,
+        )
+
+    @classmethod
+    def _copy_numpy_isolated(
+        cls,
+        value: Any,
+        np: Any,
+        *,
+        variable_name: str | None,
+        memo: dict[int, Any],
+        active: set[int],
+    ) -> Any:
+        value_id = id(value)
+        if not value.dtype.hasobject:
+            result = value.copy()
+            memo[value_id] = result
+            return result
+        result = np.empty(value.shape, dtype=value.dtype)
+        memo[value_id] = result
+        if value.dtype.names is None:
+            for index in np.ndindex(value.shape):
+                result[index] = cls._isolate_constant_recursive(
+                    value[index],
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+            return result
+        result[...] = value
+        for field_name in value.dtype.names:
+            field_dtype = value.dtype[field_name]
+            if not field_dtype.hasobject:
+                continue
+            for index in np.ndindex(value.shape):
+                result[field_name][index] = cls._isolate_constant_recursive(
+                    value[field_name][index],
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+        return result
+
+    @classmethod
+    def _copy_torch_tensor(
+        cls,
+        value: Any,
+        *,
+        variable_name: str | None,
+        memo: dict[int, Any],
+        active: set[int],
+    ) -> Any:
+        if value.requires_grad and not value.is_leaf:
+            raise cls._constant_isolation_error(
+                variable_name,
+                "non-leaf PyTorch tensors with requires_grad=True cannot preserve their autograd graph",
+            )
+        result = value.detach().clone()
+        if value.requires_grad:
+            result.requires_grad_(True)
+        memo[id(value)] = result
+        if value.grad is not None:
+            grad = cls._isolate_constant_recursive(
+                value.grad,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            result.grad = grad
+        return result
+
+    @classmethod
+    def _copy_torch_parameter(
+        cls,
+        value: Any,
+        *,
+        torch_nn: Any,
+        variable_name: str | None,
+        memo: dict[int, Any],
+        active: set[int],
+    ) -> Any:
+        if value.requires_grad and not value.is_leaf:
+            raise cls._constant_isolation_error(
+                variable_name,
+                "non-leaf PyTorch Parameters with requires_grad=True cannot preserve their autograd graph",
+            )
+        tensor_result = value.detach().clone()
+        result_param = torch_nn.Parameter(
+            tensor_result,
+            requires_grad=value.requires_grad,
+        )
+        memo[id(value)] = result_param
+        if value.grad is not None:
+            grad = cls._isolate_constant_recursive(
+                value.grad,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            result_param.grad = grad
+        return result_param
+
+    @classmethod
+    def _isolate_callable(
+        cls,
+        value: Any,
+        *,
+        variable_name: str | None,
+        memo: dict[int, Any],
+        active: set[int],
+    ) -> Any:
+        if cls._callable_is_safely_reusable(value):
+            return value
+        if isinstance(value, (types.BuiltinFunctionType, types.BuiltinMethodType)):
+            owner_object = getattr(value, "__self__", None)
+            if owner_object is None or isinstance(owner_object, types.ModuleType):
+                return value
+            if isinstance(owner_object, type):
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"built-in callable '{getattr(value, '__name__', value)}' is bound to a mutable class",
+                )
+            isolated_owner = cls._isolate_constant_recursive(
+                owner_object,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            if isolated_owner is owner_object:
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"built-in callable '{getattr(value, '__name__', value)}' could not isolate its bound owner",
+                )
+            method_name = getattr(value, "__name__", None)
+            if not isinstance(method_name, str):
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    "bound built-in callable does not expose a method name",
+                )
+            rebound = getattr(isolated_owner, method_name, None)
+            if (
+                not callable(rebound)
+                or getattr(rebound, "__self__", None) is not isolated_owner
+                or getattr(rebound, "__name__", None) != method_name
+            ):
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"bound built-in method '{method_name}' could not be rebound to the isolated owner",
+                )
+            memo[id(value)] = rebound
+            return rebound
+        if isinstance(value, types.FunctionType):
+            if value.__closure__:
+                detail = f"function '{value.__qualname__}' has closure state and cannot be isolated safely"
+            elif getattr(value, "__dict__", None):
+                detail = f"function '{value.__qualname__}' has mutable attributes"
+            else:
+                detail = f"function '{value.__qualname__}' has mutable defaults"
+            raise cls._constant_isolation_error(variable_name, detail)
+        if isinstance(value, types.MethodType):
+            function = value.__func__
+            if not cls._callable_is_safely_reusable(function):
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"callable method '{function.__qualname__}' has mutable state",
+                )
+            owner_object = value.__self__
+            if isinstance(owner_object, type):
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"callable method '{function.__qualname__}' is bound to a mutable class",
+                )
+            if cls._is_constant_immutable_value(owner_object):
+                return value
+            isolated_owner = cls._isolate_constant_recursive(
+                owner_object,
+                variable_name=variable_name,
+                memo=memo,
+                active=active,
+            )
+            if isolated_owner is owner_object:
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    f"callable method '{function.__qualname__}' could not isolate its bound instance",
+                )
+            rebound = types.MethodType(function, isolated_owner)
+            memo[id(value)] = rebound
+            return rebound
+        if isinstance(value, functools.partial):
+            if id(value) in active:
+                raise cls._constant_isolation_error(
+                    variable_name,
+                    "cyclic partial callable cannot be isolated safely",
+                )
+            active.add(id(value))
+            try:
+                isolated_function = cls._isolate_constant_recursive(
+                    value.func,
+                    variable_name=variable_name,
+                    memo=memo,
+                    active=active,
+                )
+                isolated_args = tuple(
+                    cls._isolate_constant_recursive(
+                        item,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for item in value.args
+                )
+                isolated_keywords = {
+                    key: cls._isolate_constant_recursive(
+                        item,
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    for key, item in (value.keywords or {}).items()
+                }
+                result = functools.partial(
+                    isolated_function, *isolated_args, **isolated_keywords
+                )
+                memo[id(value)] = result
+                attributes = getattr(value, "__dict__", None)
+                if attributes:
+                    copied_attributes = cls._isolate_constant_recursive(
+                        dict(attributes),
+                        variable_name=variable_name,
+                        memo=memo,
+                        active=active,
+                    )
+                    result.__dict__.update(copied_attributes)
+                return result
+            finally:
+                active.discard(id(value))
+        try:
+            isolated = copy.deepcopy(value, memo)
+        except MemoryError:
+            raise
+        except Exception as exc:
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"callable could not be copied: {type(exc).__name__}: {exc}",
+            ) from exc
+        if isolated is value:
+            raise cls._constant_isolation_error(
+                variable_name,
+                f"callable {type(value).__name__} has mutable state that cannot be isolated",
+            )
+        memo[id(value)] = isolated
+        return isolated
+
+    @staticmethod
+    def _constant_isolation_error(
+        variable_name: str | None, detail: str
+    ) -> PersistenceError:
+        label = (
+            f"constant '{variable_name}'"
+            if variable_name is not None
+            else "constant value"
+        )
+        return PersistenceError(
+            f"Cannot create an isolated copy of {label}: {detail}. "
+            "Register it with copy=False if shared mutable state is intentional, "
+            "or provide a supported copyable object."
         )
 
     def list_visible_constant(self) -> set[str]:
@@ -406,14 +1357,6 @@ class ValueAccessMixin:
     ) -> bool:
         """Report key-based constant visibility without materialization or side effects."""
         return variable_name in self._visible_constant_names()
-
-    @classmethod
-    def _is_mutable_value(cls, value: Any) -> bool:
-        if isinstance(value, _IMMUTABLE_TYPES):
-            return False
-        if isinstance(value, (tuple, frozenset)):
-            return any(cls._is_mutable_value(item) for item in value)
-        return True
 
     @staticmethod
     def _copy_value(value: Any) -> Any:
@@ -481,20 +1424,45 @@ class ValueAccessMixin:
 
     def _snapshot_runtime_state(
         self,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, ArtifactRecord], dict[str, Any]]:
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        dict[str, Any],
+        dict[str, ArtifactRecord],
+        dict[str, Any],
+        dict[str, bool],
+        set[str],
+    ]:
         return (
             {name: dict(outputs) for name, outputs in self.producer_outputs.items()},
             dict(self.para_value_dict),
             dict(self.artifact_registry),
             dict(self.manual_values),
+            dict(self._constant_copy_policies),
+            set(self._pending_shared_constant_accesses),
         )
 
     def _restore_runtime_state(
         self,
-        snapshot: tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, ArtifactRecord], dict[str, Any]],
+        snapshot: tuple[
+            dict[str, dict[str, Any]],
+            dict[str, Any],
+            dict[str, ArtifactRecord],
+            dict[str, Any],
+            dict[str, bool],
+            set[str],
+        ],
     ) -> None:
-        producer_outputs, para_values, artifacts, manual_values = snapshot
+        (
+            producer_outputs,
+            para_values,
+            artifacts,
+            manual_values,
+            copy_policies,
+            pending_accesses,
+        ) = snapshot
         self.producer_outputs = {name: dict(outputs) for name, outputs in producer_outputs.items()}
         self.para_value_dict = dict(para_values)
         self.artifact_registry = dict(artifacts)
         self.manual_values = dict(manual_values)
+        self._constant_copy_policies = dict(copy_policies)
+        self._pending_shared_constant_accesses = set(pending_accesses)

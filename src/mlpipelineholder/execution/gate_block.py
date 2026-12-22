@@ -4,6 +4,7 @@ from typing import Any, TYPE_CHECKING
 
 from ..exceptions import ExecutionError, RegistrationError
 from .function_registry import inspect_input_names, resolve_callable
+from .context import ConstantInvocationContext, user_code_scope
 from ..core.models import FunctionRegistration
 
 if TYPE_CHECKING:
@@ -41,8 +42,17 @@ class GateBlock:
         overrides: dict[str, Any],
         visible_outputs: dict[str, Any],
         parent_config: Any | None = None,
+        *,
+        visible_value_origins: dict[str, Any] | None = None,
     ) -> bool:
+        visible_constants = self.parent._visible_manual_values_before_priority(None)
+        visible_constant_owners = (
+            self.parent._visible_constant_owners_before_priority(None)
+        )
+        if visible_value_origins is None:
+            visible_value_origins = self.parent._incoming_parent_value_origins()
         if self.config_field_name is not None:
+            constant_context = ConstantInvocationContext()
             value = self.parent._resolve_named_input(
                 self.config_field_name,
                 self.registration.function_name,
@@ -52,16 +62,29 @@ class GateBlock:
                 {},
                 [],
                 set(visible_outputs).union(self.parent.list_declared_outputs()),
+                visible_constants=visible_constants,
+                visible_constant_owners=visible_constant_owners,
+                visible_value_origins=visible_value_origins,
+                constant_context=constant_context,
             )
-            return value == self.expected_value
+            constant_context.mark_exposed()
+            with user_code_scope("execution"):
+                return value == self.expected_value
 
+        constant_context = ConstantInvocationContext()
         positional_args, keyword_args, _ = self.parent._prepare_call_arguments(
             self.registration,
             overrides,
             visible_outputs,
             parent_config,
+            visible_constants=visible_constants,
+            visible_constant_owners=visible_constant_owners,
+            visible_value_origins=visible_value_origins,
+            constant_context=constant_context,
         )
-        result = self.registration.callable_obj(*positional_args, **keyword_args)
+        constant_context.mark_exposed()
+        with user_code_scope("execution"):
+            result = self.registration.callable_obj(*positional_args, **keyword_args)
         if not isinstance(result, bool):
             raise ExecutionError("Gate block must return a boolean value")
         return result == self.expected_value

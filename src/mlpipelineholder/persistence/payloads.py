@@ -59,6 +59,8 @@ class PayloadMixin:
         project_root: Any = None
         pipeline_backup_root: Any = None
         manual_values: dict[str, Any] = {}
+        _constant_copy_policies: dict[str, bool] = {}
+        _pending_shared_constant_accesses: set[str] = set()
         strict_mode: bool = False
         colourful_logs: bool = False
         memory_saving_mode: bool = False
@@ -67,6 +69,8 @@ class PayloadMixin:
         _clean_config_baseline: Any = None
         _clean_constant_baseline: dict[str, dict[str, Any]] | None = None
         _clean_baseline_error: str | None = None
+        _clean_baseline_retryable: bool = False
+        _clean_baseline_attempts: int = 0
         _seed: int | None = None
         _deterministic_torch: bool = False
 
@@ -431,6 +435,8 @@ class PayloadMixin:
             "definition_config": self._serialize_config_for_save(self._clean_config_baseline),
             "clean_constant_baseline": self._clean_constant_baseline,
             "clean_baseline_error": self._clean_baseline_error,
+            "clean_baseline_retryable": self._clean_baseline_retryable,
+            "clean_baseline_attempts": self._clean_baseline_attempts,
             "seed": self._seed,
             "deterministic_torch": self._deterministic_torch,
             "execution_priority": self.execution_priority,
@@ -544,6 +550,7 @@ class PayloadMixin:
             "registration_name": node.registration_name,
             "execution_priority": node.execution_priority,
             "exclude_self_outputs": sorted(node.exclude_self_outputs),
+            "description": node.description,
             "functions": functions,
             "registered_args": [
                 {"name": registration.name, "ordered_items": registration.ordered_items}
@@ -621,6 +628,8 @@ class PayloadMixin:
             ),
             "clean_constant_baseline": self._clean_constant_baseline,
             "clean_baseline_error": self._clean_baseline_error,
+            "clean_baseline_retryable": self._clean_baseline_retryable,
+            "clean_baseline_attempts": self._clean_baseline_attempts,
             "seed": self._seed,
             "deterministic_torch": self._deterministic_torch,
             "execution_priority": self.execution_priority,
@@ -654,6 +663,16 @@ class PayloadMixin:
                 )
                 for output_name, value in self.manual_values.items()
             },
+            "constant_copy_policies": {
+                output_name: bool(self._constant_copy_policies.get(output_name, False))
+                for output_name in self.manual_values
+            },
+            "pending_shared_constant_accesses": sorted(
+                name
+                for name in self._pending_shared_constant_accesses
+                if name in self.manual_values
+                and not self._constant_copy_policies.get(name, False)
+            ),
             "producer_outputs": {
                 node_name: {
                     output_name: self._serialize_runtime_value_for_save(

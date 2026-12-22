@@ -297,6 +297,7 @@ class RegistrationMixin:
         def _create_execution_block(
             self, registration_name: str, execution_priority: float,
             *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+            description: str | None = None,
         ) -> Any: ...
         @staticmethod
         def _is_execution_block(node: Any) -> bool: ...
@@ -304,11 +305,13 @@ class RegistrationMixin:
     def add_block(
         self: Any, registration_name: str, execution_priority: float, forced: bool = True,
         *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        description: str | None = None,
     ) -> Any:
         validate_registration_name(registration_name, owner_label="block")
         validate_execution_priority(execution_priority, owner_label="block", allow_none=False)
         block = self._create_execution_block(
             registration_name, execution_priority, exclude_self_outputs=exclude_self_outputs,
+            description=description,
         )
         conflicts = self._registration_conflicts(block, execution_priority)
         self._raise_on_priority_conflict_with_different_name(
@@ -326,6 +329,8 @@ class RegistrationMixin:
             and len(existing_block.functions) == 1
             and isinstance(existing_block.functions[0], ExpressionRegistration)
         ):
+            if description is not None:
+                existing_block.description = description
             return existing_block
         if conflicts and not forced:
             self.logger.warning(
@@ -346,11 +351,13 @@ class RegistrationMixin:
     def _add_block_strict(
         self: Any, registration_name: str, execution_priority: float,
         *, exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        description: str | None = None,
     ):
         validate_registration_name(registration_name, owner_label="block")
         validate_execution_priority(execution_priority, owner_label="block", allow_none=False)
         block = self._create_execution_block(
             registration_name, execution_priority, exclude_self_outputs=exclude_self_outputs,
+            description=description,
         )
         self._register_node(block)
         return block
@@ -522,6 +529,7 @@ class RegistrationMixin:
         param_mapping: dict[str, str | None] | None = None,
         overridden_outputs: dict[str, tuple[str, str]] | None = None,
         exclude_self_outputs: list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        description: str | None = None,
     ) -> None:
         atom_cls: Any = atom_pipeline_class()
         atom_cls.create(
@@ -541,6 +549,7 @@ class RegistrationMixin:
             param_mapping=param_mapping,
             overridden_outputs=overridden_outputs,
             exclude_self_outputs=exclude_self_outputs,
+            description=description,
         )
 
     def _validate_strict_attach(

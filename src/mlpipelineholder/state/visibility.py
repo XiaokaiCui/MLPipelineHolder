@@ -78,30 +78,109 @@ class VisibilityMixin:
             if isinstance(value, ArtifactRecord)
         }
 
+    def _incoming_parent_values_and_origins(
+        self,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if self.parent_pipeline is None or self.execution_priority is None:
+            return {}, {}
+        return self.parent_pipeline._visible_values_and_origins_before_priority(
+            self.execution_priority
+        )
+
+    def _visible_values_and_origins_before_priority(
+        self,
+        priority: float | None,
+        upstream_outputs: dict[str, Any] | None = None,
+        upstream_origins: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if upstream_outputs is None and upstream_origins is None:
+            parent_values, parent_origins = self._incoming_parent_values_and_origins()
+            values = dict(parent_values)
+            origins: dict[str, Any] = dict(parent_origins)
+        elif upstream_outputs is None:
+            values = dict(self._incoming_parent_outputs())
+            origins = dict(upstream_origins or {})
+        else:
+            values = dict(upstream_outputs)
+            origins = (
+                dict(upstream_origins)
+                if upstream_origins is not None
+                else {name: None for name in values}
+            )
+        for name, value in self.manual_values.items():
+            values[name] = value
+            origins[name] = self
+        if priority is not None:
+            for node in self._sorted_nodes():
+                if node.execution_priority >= priority:
+                    break
+                for name, value in self.producer_outputs.get(node.registration_name, {}).items():
+                    values[name] = value
+                    origins[name] = None
+                if _is_child_pipeline(node):
+                    for name, value in node.para_value_dict.items():
+                        values[name] = value
+                        origins[name] = node if name in node.manual_values else None
+        return values, origins
+
+    def _execution_visible_values_and_origins(
+        self,
+        priority: float | None,
+        *,
+        upstream_outputs: dict[str, Any] | None,
+        upstream_origins: dict[str, Any] | None,
+        prior_outputs: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        values, origins = self._visible_values_and_origins_before_priority(
+            priority,
+            upstream_outputs=upstream_outputs,
+            upstream_origins=upstream_origins,
+        )
+        for name, value in self.manual_values.items():
+            values[name] = value
+            origins[name] = self
+        if prior_outputs:
+            for name, value in prior_outputs.items():
+                values[name] = value
+                origins[name] = None
+        return values, origins
+
     def _visible_outputs_before_priority(
         self,
         priority: float | None,
         upstream_outputs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        visible = dict(
-            self._incoming_parent_outputs()
-            if upstream_outputs is None
-            else upstream_outputs
+        values, _ = self._visible_values_and_origins_before_priority(
+            priority,
+            upstream_outputs=upstream_outputs,
         )
-        visible.update(self.manual_values)
-        if priority is None:
-            return visible
-        for node in self._sorted_nodes():
-            if node.execution_priority >= priority:
-                break
-            visible.update(self._node_visible_outputs(node))
-        return visible
+        return values
 
     def _node_visible_outputs(self, node: Any) -> dict[str, Any]:
         outputs = dict(self.producer_outputs.get(node.registration_name, {}))
         if _is_child_pipeline(node):
             outputs.update(node.para_value_dict)
         return outputs
+
+    def _incoming_parent_value_origins(self) -> dict[str, Any]:
+        if self.parent_pipeline is None or self.execution_priority is None:
+            return {}
+        return self.parent_pipeline._visible_value_origins_before_priority(
+            self.execution_priority
+        )
+
+    def _visible_value_origins_before_priority(
+        self,
+        priority: float | None,
+        upstream_outputs: dict[str, Any] | None = None,
+        upstream_origins: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        _, origins = self._visible_values_and_origins_before_priority(
+            priority,
+            upstream_outputs=upstream_outputs,
+            upstream_origins=upstream_origins,
+        )
+        return origins
 
     def _incoming_parent_output_names(self) -> set[str]:
         if self.parent_pipeline is None or self.execution_priority is None:
@@ -174,6 +253,37 @@ class VisibilityMixin:
         if self.parent_pipeline is None or self.execution_priority is None:
             return {}
         return self.parent_pipeline._visible_manual_values_before_priority(self.execution_priority)
+
+    def _incoming_parent_constant_owners(self) -> dict[str, Any]:
+        if self.parent_pipeline is None or self.execution_priority is None:
+            return {}
+        return self.parent_pipeline._visible_constant_owners_before_priority(
+            self.execution_priority
+        )
+
+    def _visible_constant_owners_before_priority(
+        self, priority: float | None
+    ) -> dict[str, Any]:
+        owners = dict(self._incoming_parent_constant_owners())
+        for name in self.manual_values:
+            owners[name] = self
+        if priority is None:
+            return owners
+        for node in self._sorted_nodes():
+            if node.execution_priority >= priority:
+                break
+            if _is_child_pipeline(node):
+                for name in node.manual_values:
+                    owners[name] = node
+        return owners
+
+    def _ancestor_constant_owner(self, variable_name: str) -> Any | None:
+        current = self.parent_pipeline
+        while current is not None:
+            if variable_name in current.manual_values:
+                return current
+            current = current.parent_pipeline
+        return None
 
     def _visible_manual_values_before_priority(self, priority: float | None) -> dict[str, Any]:
         visible = dict(self._incoming_parent_manual_values())

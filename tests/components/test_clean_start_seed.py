@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import errno
 import pickle
 import random
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -11,7 +13,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from mlpipelineholder import PipelineHolder, RegistrationError
+from mlpipelineholder import PersistenceError, PipelineHolder, RegistrationError
 from mlpipelineholder.core.models import ArtifactRecord, RuntimeValueReference
 
 
@@ -29,6 +31,20 @@ def draw(scale: int, items: list[int]) -> tuple[float, int, int]:
 
 def read_items(items: list[int]) -> int:
     return len(items)
+
+
+def mutate_items(items: list[int]) -> int:
+    items.append(2)
+    return len(items)
+
+
+def mutate_items_then_fail(items: list[int]) -> int:
+    items.append(2)
+    raise RuntimeError("boom after mutation")
+
+
+def consume_with_missing(items: list[int], missing: int) -> int:
+    return len(items) + missing
 
 
 def always_true() -> bool:
@@ -63,11 +79,11 @@ class CleanStartSeedTests(unittest.TestCase):
             pipeline.run_all(clean_start=True)
             self.assertEqual(tuple(pipeline.get_value(name) for name in ("py", "np", "score")), expected)
             self.assertEqual(pipeline.get_config_value("scale"), 2)
-            self.assertEqual(pipeline.manual_values["items"], [1, 10])
+            self.assertEqual(pipeline.manual_values["items"], [1])
             self.assertNotIn("late", pipeline.manual_values)
             pipeline.run_all(clean_start=True)
             self.assertEqual(tuple(pipeline.get_value(name) for name in ("py", "np", "score")), expected)
-            self.assertEqual(pipeline.manual_values["items"], [1, 10])
+            self.assertEqual(pipeline.manual_values["items"], [1])
             self.assertGreaterEqual(len(pipeline.run_history), 3)
 
     def test_first_child_execution_snapshots_sibling_and_child_clean_scope(self) -> None:
@@ -174,7 +190,7 @@ class CleanStartSeedTests(unittest.TestCase):
             loaded.run_all(clean_start=True)
             self.assertEqual(loaded.get_value("np"), expected)
             self.assertEqual(loaded.get_config_value("scale"), 2)
-            self.assertEqual(loaded.manual_values["items"], [1, 10])
+            self.assertEqual(loaded.manual_values["items"], [1])
 
 
 class CleanStartScopeTests(unittest.TestCase):
@@ -794,7 +810,7 @@ class ManagedStudyIdentityTests(unittest.TestCase):
             self.assertIsInstance(record, ArtifactRecord)
             self.assertEqual(record.serializer, "optuna-study")
 
-    def test_trials_added_after_clean_start_survive_save_and_load(self) -> None:
+    def test_trials_added_to_protected_study_getter_do_not_change_stored_constant(self) -> None:
         try:
             import optuna  # noqa: F401
         except ImportError:
@@ -802,6 +818,29 @@ class ManagedStudyIdentityTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = PipelineHolder("root", {}, Path(tmp) / "root")
             root.set_constant_value("study", self._study("baseline"))
+            root.run_all()
+            root.run_all(clean_start=True)
+            root.get_constant_value("study").optimize(
+                lambda trial: trial.suggest_float("x", 0, 1), n_trials=1
+            )
+            bundle = Path(tmp) / "bundle"
+            root.save_pipeline(bundle)
+
+            loaded = PipelineHolder.load_pipeline(
+                bundle, forced_deleting=True, trust_project=True
+            )
+            restored = loaded.get_constant_value("study")
+            self.assertEqual(len(restored.trials), 1)
+            self.assertIsInstance(loaded.manual_values["study"], ArtifactRecord)
+
+    def test_shared_study_getter_trials_survive_save_and_load(self) -> None:
+        try:
+            import optuna  # noqa: F401
+        except ImportError:
+            self.skipTest("Optuna not installed")
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("study", self._study("baseline"), copy=False)
             root.run_all()
             root.run_all(clean_start=True)
             root.get_constant_value("study").optimize(
@@ -1638,6 +1677,666 @@ class CleanBaselineRollbackErrorTests(unittest.TestCase):
                     )
                 )
             )
+
+
+class CleanBaselineRetryTests(unittest.TestCase):
+    @staticmethod
+    def _flaky_writer(target: Any, error: BaseException):
+        original = target._write_baseline_entry
+        state = {"calls": 0}
+
+        def write(*args: Any, **kwargs: Any) -> Any:
+            state["calls"] += 1
+            if state["calls"] == 1:
+                raise error
+            return original(*args, **kwargs)
+
+        return write, state
+
+    def test_failure_classification_uses_the_original_chain(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            classify = root._baseline_failure_is_retryable
+            self.assertTrue(classify(OSError(errno.ENOSPC, "full")))
+            self.assertTrue(classify(OSError(errno.EIO, "io")))
+            self.assertTrue(classify(TimeoutError("timeout")))
+            self.assertTrue(classify(ConnectionError("network")))
+            self.assertTrue(classify(MemoryError()))
+            self.assertFalse(classify(OSError(errno.EACCES, "denied")))
+            self.assertFalse(classify(FileNotFoundError(errno.ENOENT, "missing")))
+            self.assertFalse(classify(TypeError("bad")))
+            self.assertFalse(classify(ValueError("bad")))
+
+            class LockedError(sqlite3.OperationalError):
+                sqlite_errorcode = 5
+
+            class LockedExtendedError(sqlite3.OperationalError):
+                sqlite_errorcode = 261
+
+            class FailedError(sqlite3.OperationalError):
+                sqlite_errorcode = 1
+
+            self.assertTrue(classify(LockedError("locked")))
+            self.assertTrue(classify(LockedExtendedError("busy")))
+            self.assertFalse(classify(FailedError("no such table")))
+            self.assertFalse(classify(sqlite3.OperationalError("no code")))
+
+            try:
+                try:
+                    raise OSError(errno.ENOSPC, "full")
+                except OSError as cause:
+                    raise ValueError("wrapped") from cause
+            except ValueError as exc:
+                self.assertTrue(classify(exc))
+
+    def test_transient_failure_retries_after_execution_and_warns(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.add_block("mutate", 1).register_function(mutate_items, ["count"])
+            writer, state = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                root.run_all()
+
+            self.assertEqual(root.get_value("count"), 2)
+            self.assertIsNone(root._clean_constant_baseline)
+            self.assertTrue(root._clean_baseline_retryable)
+            self.assertEqual(root._clean_baseline_attempts, 1)
+            self.assertEqual(state["calls"], 1)
+
+            with patch.object(root.logger, "warning") as warning:
+                root.run_all()
+
+            self.assertIsNotNone(root._clean_constant_baseline)
+            self.assertEqual(root._clean_baseline_attempts, 0)
+            self.assertFalse(root._clean_baseline_retryable)
+            entry = (root._clean_constant_baseline or {})["items"]
+            with _baseline_file(root.project_root / "clean_baseline", entry).open("rb") as handle:
+                self.assertEqual(pickle.load(handle), [1, 2])
+            messages = [str(call) for call in warning.call_args_list]
+            self.assertTrue(
+                any(
+                    "Automatic baseline capture succeeded" in message
+                    and "items" in message
+                    for message in messages
+                ),
+                messages,
+            )
+
+    def test_owner_scoped_marker_and_warning_for_child_consumption(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            child = PipelineHolder("child", {}, Path(tmp) / "child")
+            child.add_block("consume", 1).register_function(mutate_items, ["count"])
+            root.add_child_pipeline(child, 1)
+            writer, state = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                root.run_all()
+            self.assertEqual(root._pending_shared_constant_accesses, {"items"})
+            self.assertEqual(child._pending_shared_constant_accesses, set())
+
+            with patch.object(root.logger, "warning") as warning:
+                root.run_all()
+            self.assertEqual(root._pending_shared_constant_accesses, set())
+            self.assertEqual(state["calls"], 1)
+            messages = [str(call) for call in warning.call_args_list]
+            self.assertTrue(
+                any("root" in message and "items" in message for message in messages),
+                messages,
+            )
+            entry = (root._clean_constant_baseline or {})["items"]
+            with _baseline_file(root.project_root / "clean_baseline", entry).open("rb") as handle:
+                self.assertEqual(pickle.load(handle), [1, 2])
+
+    def test_failed_argument_preparation_does_not_mark_exposure(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.add_block("consume", 1).register_function(
+                consume_with_missing, ["out"]
+            )
+            writer, _ = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                with self.assertRaises(Exception):
+                    root.run_all()
+            self.assertEqual(root._pending_shared_constant_accesses, set())
+
+    def test_failed_function_and_expression_retain_exposure_markers(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.add_block("failing", 1).register_function(
+                mutate_items_then_fail, ["out"]
+            )
+            writer, _ = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                with self.assertRaises(Exception):
+                    root.run_all()
+            self.assertIn("items", root._pending_shared_constant_accesses)
+
+            expression_root = PipelineHolder("expr-root", {}, Path(tmp) / "expr")
+            expression_root.set_constant_value("payload", {"items": [1]}, copy=False)
+            expression_root.add_block("expr", 1).register_expression(
+                "result = (payload['items'].append(2), 1 / 0)[0]"
+            )
+            expr_writer, _ = self._flaky_writer(
+                expression_root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(expression_root, "_write_baseline_entry", side_effect=expr_writer):
+                with self.assertRaises(Exception):
+                    expression_root.run_all()
+            self.assertIn("payload", expression_root._pending_shared_constant_accesses)
+
+    def test_getter_inside_execution_marks_but_outside_does_not(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.set_constant_value("other", [1], copy=False)
+            self.assertEqual(root._pending_shared_constant_accesses, set())
+            root.get_constant_value("other")
+            self.assertEqual(root._pending_shared_constant_accesses, set())
+
+            def read_constant() -> int:
+                return len(root.get_constant_value("items"))
+
+            root.add_block("getter", 1).register_function(read_constant, ["out"])
+            writer, _ = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                root.run_all()
+            self.assertEqual(root._pending_shared_constant_accesses, {"items"})
+
+    def test_replacement_and_removal_clear_markers_and_failed_replace_preserves(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.add_block("mutate", 1).register_function(mutate_items, ["count"])
+            writer, _ = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                root.run_all()
+            self.assertIn("items", root._pending_shared_constant_accesses)
+
+            class Uncopyable:
+                def __deepcopy__(self, memo: Any) -> Any:
+                    raise TypeError("cannot copy")
+
+            with self.assertRaises(PersistenceError):
+                root.set_constant_value("items", Uncopyable())
+            self.assertIn("items", root._pending_shared_constant_accesses)
+            root.set_constant_value("items", [2], copy=False)
+            self.assertEqual(root._pending_shared_constant_accesses, set())
+
+    def test_replacement_preserves_existing_baseline_semantics(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.snapshot_constants()
+            root.set_constant_value("items", [2], copy=False)
+            self.assertEqual(root._pending_shared_constant_accesses, set())
+            root.run_all(clean_start=True)
+            self.assertEqual(root.get_constant_value("items"), [1])
+
+    def test_explicit_snapshot_clears_markers_without_automatic_warning(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.add_block("mutate", 1).register_function(mutate_items, ["count"])
+            writer, _ = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                root.run_all()
+            self.assertIn("items", root._pending_shared_constant_accesses)
+            with patch.object(root.logger, "warning") as warning:
+                root.snapshot_constants()
+            self.assertEqual(root._pending_shared_constant_accesses, set())
+            messages = [str(call) for call in warning.call_args_list]
+            self.assertFalse(
+                any("Automatic baseline capture succeeded" in message for message in messages)
+            )
+
+    def test_pending_markers_survive_save_and_load(self) -> None:
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = PipelineHolder("root", {}, tmp_path / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.add_block("mutate", 1).register_function(mutate_items, ["count"])
+            writer, _ = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                root.run_all()
+            self.assertIn("items", root._pending_shared_constant_accesses)
+            bundle = tmp_path / "bundle"
+            root.save_pipeline(bundle)
+            loaded = PipelineHolder.load_pipeline(
+                bundle, forced_deleting=True, trust_project=True
+            )
+            self.assertEqual(loaded._pending_shared_constant_accesses, {"items"})
+            with patch.object(loaded.logger, "warning") as warning:
+                loaded.run_all()
+            self.assertEqual(loaded._pending_shared_constant_accesses, set())
+            messages = [str(call) for call in warning.call_args_list]
+            self.assertTrue(
+                any("Automatic baseline capture succeeded" in message for message in messages),
+                messages,
+            )
+
+    def test_clean_start_restores_copy_policy(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1])
+            root.snapshot_constants()
+            root.run_all(clean_start=True)
+            self.assertTrue(root._constant_copy_policies["items"])
+            root.set_constant_value("items", [2])
+            root.run_all(clean_start=True)
+            self.assertEqual(root.get_constant_value("items"), [1])
+            self.assertTrue(root._constant_copy_policies["items"])
+
+    def test_transient_retry_captures_mutated_copy_false_constant(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.add_block("mutate", 1).register_function(mutate_items, ["count"])
+            writer, _ = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                root.run_all()
+            with patch.object(root.logger, "warning"):
+                root.run_all()
+            entry = (root._clean_constant_baseline or {})["items"]
+            with _baseline_file(root.project_root / "clean_baseline", entry).open("rb") as handle:
+                self.assertEqual(pickle.load(handle), [1, 2])
+
+    def test_transient_retry_attempts_are_bounded(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1])
+
+            def fail(*args: Any, **kwargs: Any) -> Any:
+                state["calls"] += 1
+                raise OSError(errno.ENOSPC, "temporary disk full")
+
+            state = {"calls": 0}
+            with (
+                patch.object(root, "_write_baseline_entry", side_effect=fail),
+                patch.object(root.logger, "warning") as warning,
+            ):
+                for _ in range(4):
+                    root.run_all()
+
+            self.assertEqual(state["calls"], 3)
+            self.assertEqual(root._clean_baseline_attempts, 3)
+            self.assertFalse(root._clean_baseline_retryable)
+            self.assertIn("retry limit reached", root._clean_baseline_error or "")
+            self.assertLessEqual(warning.call_count, 2)
+
+    def test_permanent_failure_is_not_retried(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("bad", Lock(), copy=False)
+            calls = {"count": 0}
+
+            def fail(*args: Any, **kwargs: Any) -> Any:
+                calls["count"] += 1
+                raise TypeError("not serializable")
+
+            with patch.object(root, "_write_baseline_entry", side_effect=fail):
+                root.run_all()
+                root.run_all()
+
+            self.assertEqual(calls["count"], 1)
+            self.assertEqual(root._clean_baseline_attempts, 1)
+            self.assertFalse(root._clean_baseline_retryable)
+            self.assertIn("TypeError", root._clean_baseline_error or "")
+
+    def test_required_clean_start_retries_transient_failure(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1])
+            writer, state = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                record = root.run_all(clean_start=True)
+
+            self.assertEqual(record.status, "success")
+            self.assertEqual(state["calls"], 2)
+            self.assertIsNotNone(root._clean_constant_baseline)
+            self.assertEqual(root._clean_baseline_attempts, 0)
+            self.assertFalse(root._clean_baseline_retryable)
+
+    def test_required_clean_start_rejects_permanent_failure(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("bad", Lock(), copy=False)
+            calls = {"count": 0}
+            original = root._write_baseline_entry
+
+            def write(*args: Any, **kwargs: Any) -> Any:
+                calls["count"] += 1
+                return original(*args, **kwargs)
+
+            with patch.object(root, "_write_baseline_entry", side_effect=write):
+                with self.assertRaisesRegex(RegistrationError, "Clean baseline unavailable"):
+                    root.run_all(clean_start=True)
+
+            self.assertEqual(calls["count"], 1)
+            self.assertEqual(root._clean_baseline_attempts, 1)
+            self.assertFalse(root._clean_baseline_retryable)
+
+    def test_transient_child_failure_does_not_touch_healthy_baselines(self) -> None:
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = PipelineHolder("root", {"root_cfg": 0}, tmp_path / "root")
+            root.set_constant_value("root_items", [1])
+            child_a = PipelineHolder("a", {}, tmp_path / "a")
+            child_a.set_constant_value("items", [1])
+            child_a.add_block("count", 1).register_function(read_items, ["count"])
+            root.add_child_pipeline(child_a, 1)
+            root.run_all()
+            root_baseline = dict(root._clean_constant_baseline or {})
+            a_baseline = dict(child_a._clean_constant_baseline or {})
+
+            child_b = PipelineHolder("b", {}, tmp_path / "b")
+            child_b.set_constant_value("b_items", [2])
+            root.add_child_pipeline(child_b, 2)
+            writer, state = self._flaky_writer(
+                child_b, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(child_b, "_write_baseline_entry", side_effect=writer):
+                root.run_all()
+
+            self.assertIsNone(child_b._clean_constant_baseline)
+            self.assertTrue(child_b._clean_baseline_retryable)
+            self.assertEqual(child_b._clean_baseline_attempts, 1)
+            self.assertIsNotNone(child_b._clean_baseline_error)
+            self.assertIsNone(root._clean_baseline_error)
+            self.assertIsNone(child_a._clean_baseline_error)
+            self.assertEqual(root._clean_constant_baseline, root_baseline)
+            self.assertEqual(child_a._clean_constant_baseline, a_baseline)
+            self.assertEqual(state["calls"], 1)
+
+            root.run_all()
+            self.assertIsNotNone(child_b._clean_constant_baseline)
+            self.assertEqual(child_b._clean_baseline_attempts, 0)
+            self.assertEqual(root._clean_constant_baseline, root_baseline)
+            self.assertEqual(child_a._clean_constant_baseline, a_baseline)
+
+    def test_retry_state_round_trips_and_missing_fields_default_non_retryable(self) -> None:
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = PipelineHolder("root", {}, tmp_path / "root")
+            root.set_constant_value("items", [1])
+            writer, _ = self._flaky_writer(
+                root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(root, "_write_baseline_entry", side_effect=writer):
+                root.run_all()
+            self.assertTrue(root._clean_baseline_retryable)
+            self.assertEqual(root._clean_baseline_attempts, 1)
+            saved_error = root._clean_baseline_error
+
+            bundle = tmp_path / "bundle"
+            root.save_pipeline(bundle)
+            loaded = PipelineHolder.load_pipeline(
+                bundle, forced_deleting=True, trust_project=True
+            )
+            self.assertTrue(loaded._clean_baseline_retryable)
+            self.assertEqual(loaded._clean_baseline_attempts, 1)
+            self.assertEqual(loaded._clean_baseline_error, saved_error)
+            loaded.run_all()
+            self.assertIsNotNone(loaded._clean_constant_baseline)
+            self.assertEqual(loaded._clean_baseline_attempts, 0)
+            self.assertFalse(loaded._clean_baseline_retryable)
+
+            legacy_root = PipelineHolder("root", {}, tmp_path / "legacy_root")
+            legacy_root.set_constant_value("items", [1])
+            legacy_writer, _ = self._flaky_writer(
+                legacy_root, OSError(errno.ENOSPC, "temporary disk full")
+            )
+            with patch.object(legacy_root, "_write_baseline_entry", side_effect=legacy_writer):
+                legacy_root.run_all()
+            legacy_bundle = tmp_path / "legacy_bundle"
+            legacy_root.save_pipeline(legacy_bundle)
+            state_path = legacy_bundle / "pipeline_state.pkl"
+            payload = pickle.loads(state_path.read_bytes())
+            payload.pop("clean_baseline_retryable", None)
+            payload.pop("clean_baseline_attempts", None)
+            state_path.write_bytes(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+            legacy_loaded = PipelineHolder.load_pipeline(
+                legacy_bundle, forced_deleting=True, trust_project=True
+            )
+            self.assertFalse(legacy_loaded._clean_baseline_retryable)
+            self.assertEqual(legacy_loaded._clean_baseline_attempts, 0)
+
+
+class CleanBaselineValidationTests(unittest.TestCase):
+    def _saved_payload(
+        self,
+        tmp_path: Path,
+        *,
+        with_child: bool = False,
+    ) -> tuple[Path, Path, PipelineHolder]:
+        root = PipelineHolder("root", {}, tmp_path / "root")
+        root.set_constant_value("items", [1])
+        if with_child:
+            child = PipelineHolder("child", {}, tmp_path / "child")
+            child.set_constant_value("child_items", [2])
+            root.add_child_pipeline(child, 1)
+        root.snapshot_constants()
+        bundle = tmp_path / "bundle"
+        root.save_pipeline(bundle)
+        return bundle, bundle / "pipeline_state.pkl", root
+
+    def test_invalid_persisted_retry_states_are_rejected(self) -> None:
+        cases = [
+            {"clean_baseline_attempts": 1, "clean_baseline_error": None},
+            {"clean_baseline_retryable": True, "clean_baseline_error": None},
+            {
+                "clean_baseline_retryable": True,
+                "clean_baseline_attempts": 3,
+                "clean_baseline_error": "failure",
+            },
+            {"clean_baseline_error": "   ", "clean_baseline_attempts": 0},
+        ]
+        for index, updates in enumerate(cases):
+            with self.subTest(index=index):
+                with TemporaryDirectory() as tmp:
+                    bundle, state_path, _ = self._saved_payload(Path(tmp))
+                    original = state_path.read_bytes()
+                    payload = pickle.loads(original)
+                    payload.update(updates)
+                    state_path.write_bytes(
+                        pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+                    )
+                    with self.assertRaises(PersistenceError):
+                        PipelineHolder.load_pipeline(
+                            bundle, forced_deleting=True, trust_project=True
+                        )
+
+    def test_legitimate_recovery_states_remain_loadable(self) -> None:
+        cases = [
+            {
+                "clean_baseline_error": "publication recovery failed",
+                "clean_baseline_attempts": 0,
+                "clean_baseline_retryable": False,
+            },
+            {
+                "clean_baseline_error": "retryable failure",
+                "clean_baseline_attempts": 1,
+                "clean_baseline_retryable": True,
+            },
+            {
+                "clean_baseline_error": "recovery failed with baseline present",
+                "clean_baseline_attempts": 0,
+                "clean_baseline_retryable": False,
+            },
+        ]
+        for index, updates in enumerate(cases):
+            with self.subTest(index=index):
+                with TemporaryDirectory() as tmp:
+                    bundle, state_path, _ = self._saved_payload(Path(tmp))
+                    payload = pickle.loads(state_path.read_bytes())
+                    payload.update(updates)
+                    state_path.write_bytes(
+                        pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+                    )
+                    loaded = PipelineHolder.load_pipeline(
+                        bundle, forced_deleting=True, trust_project=True
+                    )
+                    self.assertEqual(loaded.get_constant_value("items"), [1])
+
+    def test_invalid_persisted_child_baseline_rejects_entire_load(self) -> None:
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bundle, state_path, root = self._saved_payload(tmp_path, with_child=True)
+            work_root = root.project_root
+            payload = pickle.loads(state_path.read_bytes())
+            child_payload = payload["nodes"][0]["payload"]
+            child_payload.update(
+                {
+                    "clean_baseline_attempts": 1,
+                    "clean_baseline_error": None,
+                    "clean_baseline_retryable": False,
+                }
+            )
+            state_path.write_bytes(
+                pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+            )
+            with self.assertRaises(PersistenceError):
+                PipelineHolder.load_pipeline(
+                    bundle, forced_deleting=True, trust_project=True
+                )
+            self.assertTrue(work_root.exists())
+
+    def test_invalid_runtime_retry_state_blocks_clean_start_before_mutation(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1])
+            root.set_configs({})
+            root.snapshot_constants()
+            root.set_constant_value("items", [2])
+            root._clean_baseline_attempts = 1
+            root._clean_baseline_error = None
+            with self.assertRaisesRegex(RegistrationError, "Invalid clean baseline state"):
+                root.run_all(clean_start=True)
+            self.assertEqual(root.get_constant_value("items"), [2])
+
+    def test_child_clean_start_ignores_runtime_invalid_sibling(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            child = PipelineHolder("child", {}, Path(tmp) / "child")
+            child.set_constant_value("items", [1])
+            child.add_block("count", 1).register_function(read_items, ["count"])
+            sibling = PipelineHolder("sibling", {}, Path(tmp) / "sibling")
+            sibling.set_constant_value("sibling_items", [3])
+            child.snapshot_constants()
+            sibling.snapshot_constants()
+            root.add_child_pipeline(child, 1)
+            root.add_child_pipeline(sibling, 2)
+            sibling._clean_baseline_attempts = 1
+            sibling._clean_baseline_error = None
+            child.set_constant_value("items", [9])
+            child.run_all(clean_start=True)
+            self.assertEqual(child.get_constant_value("items"), [1])
+            self.assertEqual(sibling._clean_baseline_attempts, 1)
+
+    def test_missing_required_baseline_raises_before_restoration(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [2])
+            root._clean_constant_baseline = None
+            with patch.object(root, "_ensure_constant_baselines"):
+                with self.assertRaisesRegex(RegistrationError, "Clean baseline unavailable"):
+                    root.run_all(clean_start=True)
+            self.assertEqual(root.get_constant_value("items"), [2])
+
+    def test_empty_baseline_mapping_is_valid(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.snapshot_constants()
+            root.run_all(clean_start=True)
+            self.assertEqual(root._clean_constant_baseline or {}, {})
+
+    def test_clean_start_rollback_restores_policy_and_pending_marker(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            root.set_constant_value("items", [1], copy=False)
+            root.snapshot_constants()
+            root.set_constant_value("items", [2], copy=True)
+            root._pending_shared_constant_accesses.add("items")
+            with patch.object(
+                root, "_rebuild_visible_state", side_effect=RuntimeError("commit failed")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "commit failed"):
+                    root.run_all(clean_start=True)
+            self.assertEqual(root.get_constant_value("items"), [2])
+            self.assertTrue(root._constant_copy_policies["items"])
+            self.assertEqual(root._pending_shared_constant_accesses, {"items"})
+
+    def test_copy_policy_and_pending_marker_metadata_are_validated(self) -> None:
+        invalid_cases = [
+            {"constant_copy_policies": {"items": "yes"}},
+            {"constant_copy_policies": {"missing": False}},
+            {
+                "constant_copy_policies": {"items": True},
+                "pending_shared_constant_accesses": ["items"],
+            },
+            {
+                "constant_copy_policies": {"items": False},
+                "pending_shared_constant_accesses": ["missing"],
+            },
+        ]
+        for index, updates in enumerate(invalid_cases):
+            with self.subTest(index=index):
+                with TemporaryDirectory() as tmp:
+                    bundle, state_path, _ = self._saved_payload(Path(tmp))
+                    payload = pickle.loads(state_path.read_bytes())
+                    payload.update(updates)
+                    state_path.write_bytes(
+                        pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+                    )
+                    with self.assertRaises(PersistenceError):
+                        PipelineHolder.load_pipeline(
+                            bundle, forced_deleting=True, trust_project=True
+                        )
+        with TemporaryDirectory() as tmp:
+            bundle, state_path, _ = self._saved_payload(Path(tmp))
+            payload = pickle.loads(state_path.read_bytes())
+            payload["constant_copy_policies"] = {"items": False}
+            payload["pending_shared_constant_accesses"] = ["items"]
+            state_path.write_bytes(
+                pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+            )
+            loaded = PipelineHolder.load_pipeline(
+                bundle, forced_deleting=True, trust_project=True
+            )
+            self.assertEqual(loaded._pending_shared_constant_accesses, {"items"})
+            self.assertFalse(loaded._constant_copy_policies["items"])
+
+    def test_runtime_snapshot_does_not_copy_large_constant(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = PipelineHolder("root", {}, Path(tmp) / "root")
+            value = [1] * 1000
+            root.set_constant_value("items", value, copy=False)
+            snapshot = root._snapshot_runtime_state()
+            self.assertIs(snapshot[3]["items"], value)
+            self.assertIs(root.manual_values["items"], value)
 
 
 class CleanBaselineChildIsolationTests(unittest.TestCase):
